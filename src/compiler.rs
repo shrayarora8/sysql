@@ -68,6 +68,7 @@ mod tests {
     fn cond(column: &str, value: &str) -> Cond {
         Cond {
             column: column.to_string(),
+            op: Op::Eq,
             value: value.to_string(),
         }
     }

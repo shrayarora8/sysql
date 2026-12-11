@@ -165,10 +165,12 @@ mod tests {
             conds: vec![
                 Cond {
                     column: "name".to_string(),
+                    op: Op::Eq,
                     value: "curl".to_string(),
                 },
                 Cond {
                     column: "pid".to_string(),
+                    op: Op::Eq,
                     value: "42".to_string(),
                 },
             ],

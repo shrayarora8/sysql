@@ -7,8 +7,15 @@ use rustyline::error::ReadlineError;
 const HELP: &str = "\
 Statements
   RECORD processes [WHERE column = value [AND ...]] FOR seconds
-  SELECT column, ... FROM processes [WHERE column = value [AND ...]]
-  SELECT * FROM processes
+  SELECT columns FROM processes
+      [DURING LAST n SECONDS|MINUTES|HOURS|DAYS]
+      [WHERE column op value [AND ...]]
+      [GROUP BY column, ...]
+      [ORDER BY column [ASC|DESC]]
+      [LIMIT n]
+
+  columns is *, or a list that may include COUNT(*)
+  op is = or !=, and also < > <= >= for time and pid
 
 Commands
   \\d          show the columns you can use
@@ -19,7 +26,8 @@ Commands
 Examples
   RECORD processes WHERE name = 'curl' FOR 30
   SELECT time, pid, user FROM processes WHERE name = 'curl'
-  SELECT * FROM processes WHERE user = 'root'";
+  SELECT * FROM processes DURING LAST 10 MINUTES WHERE pid > 1000
+  SELECT name, COUNT(*) FROM processes GROUP BY name ORDER BY count DESC LIMIT 5";
 
 fn show_columns() {
     let columns = [

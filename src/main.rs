@@ -23,15 +23,17 @@ pub fn execute(text: &str) {
             recorder::record(text, &script);
         }
         Some(Stmt::Select(query)) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let query = interpreter::resolve_during(&query, now);
             let users = analyzer::Users::load();
             match analyzer::analyze(&collections(), &query, &users) {
                 analyzer::Verdict::Skip { reason } => {
                     // provably empty: answer without reading events.log
                     display::info(&format!("answered without reading events.log, {}", reason));
-                    display::print_table(&Table {
-                        columns: query.columns.clone(),
-                        rows: Vec::new(),
-                    });
+                    display::print_table(&interpreter::run(&query, &[]));
                 }
                 analyzer::Verdict::Run { .. } => {
                     let rows = recorder::read_log();

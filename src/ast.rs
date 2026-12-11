@@ -12,9 +12,20 @@ pub struct Table {
     pub rows: Vec<Vec<String>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Op {
+    Eq,
+    Ne,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cond {
     pub column: String,
+    pub op: Op,
     pub value: String,
 }
 
@@ -27,9 +38,19 @@ pub struct Record {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Select {
-    pub columns: Vec<String>,
+    pub columns: Vec<String>, // COUNT(*) is the column "count"
     pub table: String,
+    pub during: Option<u64>, // DURING LAST, in seconds
     pub conds: Vec<Cond>,
+    pub group_by: Vec<String>,
+    pub order_by: Option<Order>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Order {
+    pub column: String,
+    pub desc: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
