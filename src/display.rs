@@ -26,10 +26,6 @@ pub fn green(text: &str) -> String {
     paint("32", text)
 }
 
-pub fn yellow(text: &str) -> String {
-    paint("33", text)
-}
-
 pub fn cyan(text: &str) -> String {
     paint("36", text)
 }
@@ -40,10 +36,6 @@ pub fn info(message: &str) {
 
 pub fn ok(message: &str) {
     eprintln!("{} {}", green("✓"), message);
-}
-
-pub fn warn(message: &str) {
-    eprintln!("{} {}", yellow("⚠"), yellow(message));
 }
 
 pub fn error(message: &str) {

@@ -49,7 +49,7 @@ fn show_history() {
         rows.push(vec![
             (i + 1).to_string(),
             clock(run.start),
-            clock(run.end),
+            run.end.map(clock).unwrap_or_else(|| "unfinished".to_string()),
             rule_text(&run.rule),
         ]);
     }

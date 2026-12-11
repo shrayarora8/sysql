@@ -101,8 +101,11 @@ interval:s:30 { exit(); }
      │ bpftrace loads this into the kernel; the filter runs on every program start
      │ recorder    reads the matching events and appends them to events.log
      ▼
-"SELECT ..."  → parser → interpreter reads events.log → table
+"SELECT ..."  → parser → analyzer ─ provably empty → empty table, events.log not read
+                             └─ might match → interpreter reads events.log → table
 ```
+
+The **analyzer** reads the bpftrace programs the compiler produced for past recordings and decides whether a `SELECT` could possibly return a row. If no recording could have kept one, SysQL answers right away without reading the log. It over-approximates: it never skips a query that has answers, and sometimes runs one that turns out empty. Design, soundness and numbers: [ANALYZER.md](ANALYZER.md).
 
 The code is in `src/`: `parser.rs`, `compiler.rs`, `recorder.rs`, `interpreter.rs`, `analyzer.rs`, plus `repl.rs` and `display.rs` for the shell.
 

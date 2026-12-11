@@ -23,14 +23,47 @@ pub fn execute(text: &str) {
             recorder::record(text, &script);
         }
         Some(Stmt::Select(query)) => {
-            let history = recorder::read_history();
-            if let Some(warning) = analyzer::analyze(&history, &query) {
-                display::warn(&warning);
+            let users = analyzer::Users::load();
+            match analyzer::analyze(&collections(), &query, &users) {
+                analyzer::Verdict::Skip { reason } => {
+                    // provably empty: answer without reading events.log
+                    display::info(&format!("answered without reading events.log, {}", reason));
+                    display::print_table(&Table {
+                        columns: query.columns.clone(),
+                        rows: Vec::new(),
+                    });
+                }
+                analyzer::Verdict::Run { .. } => {
+                    let rows = recorder::read_log();
+                    display::print_table(&interpreter::run(&query, &rows));
+                }
             }
-            let rows = recorder::read_log();
-            display::print_table(&interpreter::run(&query, &rows));
         }
     }
+}
+
+// what the analyzer gets: each past RECORD, recompiled to the bpftrace program
+// that collected its rows, plus anything in history.txt it cannot vouch for
+fn collections() -> Vec<analyzer::Collection> {
+    let history = recorder::read_history_full();
+    let mut out = Vec::new();
+    for run in &history.runs {
+        out.push(analyzer::Collection {
+            label: display::rule_text(&run.rule),
+            script: Some(compiler::compile(&run.rule)),
+            start: run.start,
+            end: run.end,
+        });
+    }
+    for line in &history.unreadable {
+        out.push(analyzer::Collection::unknown(line));
+    }
+    // rows with no recording to explain them (history.txt deleted, or written
+    // by an older sysql): the analyzer must not rule them out
+    if out.is_empty() && recorder::log_has_rows() {
+        out.push(analyzer::Collection::unknown("events.log without history.txt"));
+    }
+    out
 }
 
 fn main() {

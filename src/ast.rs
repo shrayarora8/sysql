@@ -36,7 +36,8 @@ pub struct Select {
 pub struct RecordRun {
     pub rule: Record,
     pub start: u64,
-    pub end: u64,
+    // None: the recording never finished (interrupted, or still running)
+    pub end: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

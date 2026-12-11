@@ -16,7 +16,25 @@ fn now() -> u64 {
         .as_secs()
 }
 
+fn append_history(line: &str) {
+    let mut history = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(HISTORY_FILE)
+        .expect("could not open history.txt");
+    writeln!(history, "{}", line).expect("could not write history.txt");
+}
+
+// Every row in events.log has to be explained by a line in history.txt, or the
+// analyzer could skip a query that has answers. So before the first row of a
+// recording is written, an unfinished line "start - text" goes in, and when
+// bpftrace exits a finished line "start end text" follows. If sysql is killed
+// in between, the unfinished line stays, and the analyzer treats that
+// recording as running until now.
 pub fn record(text: &str, script: &str) {
+    // one recording is one history line
+    let text = text.replace(['\n', '\r'], " ");
+    let text = text.as_str();
     let live = std::io::stderr().is_terminal();
     display::info(&format!("recording {}", text));
     let start = now();
@@ -37,6 +55,9 @@ pub fn record(text: &str, script: &str) {
     for line in BufReader::new(stdout).lines() {
         let line = line.expect("could not read from bpftrace");
         if let Some(row) = parse_event(&line) {
+            if count == 0 {
+                append_history(&format!("{} - {}", start, text));
+            }
             writeln!(log, "{}", line).expect("could not write events.log");
             count += 1;
             if live {
@@ -52,17 +73,18 @@ pub fn record(text: &str, script: &str) {
         }
     }
     let status = child.wait().expect("bpftrace did not finish");
+    let end = now();
     if !status.success() {
-        display::error("bpftrace failed, nothing was recorded");
+        if count == 0 {
+            display::error("bpftrace failed, nothing was recorded");
+        } else {
+            // the rows already in events.log still need their history line
+            append_history(&format!("{} {} {}", start, end, text));
+            display::error(&format!("bpftrace failed after recording {} events", count));
+        }
         return;
     }
-    let mut history = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(HISTORY_FILE)
-        .expect("could not open history.txt");
-    let end = now();
-    writeln!(history, "{} {} {}", start, end, text).expect("could not write history.txt");
+    append_history(&format!("{} {} {}", start, end, text));
     display::ok(&format!(
         "recorded {} event{} in {}s",
         count,
@@ -104,7 +126,10 @@ fn parse_history_line(line: &str) -> Option<RecordRun> {
         return None;
     }
     let start = parts[0].parse().ok()?;
-    let end = parts[1].parse().ok()?;
+    let end = match parts[1] {
+        "-" => None,
+        end => Some(end.parse().ok()?),
+    };
     match parse(parts[2])? {
         Stmt::Record(rule) => Some(RecordRun { rule, start, end }),
         _ => None,
@@ -123,15 +148,47 @@ pub fn read_log() -> Vec<Row> {
     rows
 }
 
-pub fn read_history() -> Vec<RecordRun> {
-    let text = std::fs::read_to_string(HISTORY_FILE).unwrap_or_default();
-    let mut runs = Vec::new();
+pub struct History {
+    pub runs: Vec<RecordRun>,
+    // lines that could not be read back; the analyzer has to assume the worst about them
+    pub unreadable: Vec<String>,
+}
+
+fn parse_history(text: &str) -> History {
+    let mut runs: Vec<RecordRun> = Vec::new();
+    let mut unreadable = Vec::new();
     for line in text.lines() {
-        if let Some(run) = parse_history_line(line) {
-            runs.push(run);
+        if line.trim().is_empty() {
+            continue;
         }
+        let Some(run) = parse_history_line(line) else {
+            unreadable.push(line.to_string());
+            continue;
+        };
+        // a finished line replaces the unfinished line written when it started
+        if run.end.is_some()
+            && let Some(i) = runs
+                .iter()
+                .rposition(|r| r.end.is_none() && r.start == run.start && r.rule == run.rule)
+        {
+            runs.remove(i);
+        }
+        runs.push(run);
     }
-    runs
+    History { runs, unreadable }
+}
+
+pub fn read_history_full() -> History {
+    parse_history(&std::fs::read_to_string(HISTORY_FILE).unwrap_or_default())
+}
+
+pub fn read_history() -> Vec<RecordRun> {
+    read_history_full().runs
+}
+
+// looks at the file size only, the rows are not read
+pub fn log_has_rows() -> bool {
+    std::fs::metadata(LOG_FILE).is_ok_and(|m| m.len() > 0)
 }
 
 #[cfg(test)]
@@ -168,7 +225,7 @@ mod tests {
         let run =
             parse_history_line("100 130 RECORD processes WHERE name = 'curl' FOR 30").unwrap();
         assert_eq!(run.start, 100);
-        assert_eq!(run.end, 130);
+        assert_eq!(run.end, Some(130));
         assert_eq!(run.rule.seconds, 30);
         assert_eq!(run.rule.conds[0].value, "curl");
         assert_eq!(
@@ -176,5 +233,25 @@ mod tests {
             None
         );
         assert_eq!(parse_history_line("garbage"), None);
+        assert_eq!(
+            parse_history_line("100 - RECORD processes FOR 30").unwrap().end,
+            None
+        );
+    }
+
+    // an unfinished line is dropped once its finished line follows, and kept if not
+    #[test]
+    fn test_parse_history() {
+        let h = parse_history(
+            "100 - RECORD processes WHERE name = 'curl' FOR 30\n\
+             100 130 RECORD processes WHERE name = 'curl' FOR 30\n\
+             200 - RECORD processes FOR 60\n\
+             300 301 RECORD processes WHERE pid = 1 FOR 1\n\
+             \n\
+             not a history line\n",
+        );
+        let ends: Vec<(u64, Option<u64>)> = h.runs.iter().map(|r| (r.start, r.end)).collect();
+        assert_eq!(ends, vec![(100, Some(130)), (200, None), (300, Some(301))]);
+        assert_eq!(h.unreadable, vec!["not a history line".to_string()]);
     }
 }
