@@ -1,6 +1,7 @@
 use crate::ast::*;
 use crate::display::{self, clock, dim, green};
 use crate::parser::parse;
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::process::{Command, Stdio};
@@ -51,6 +52,7 @@ pub fn record(text: &str, script: &str) {
         .append(true)
         .open(LOG_FILE)
         .expect("could not open events.log");
+    let names = user_names();
     let mut count = 0;
     for line in BufReader::new(stdout).lines() {
         let line = line.expect("could not read from bpftrace");
@@ -67,7 +69,7 @@ pub fn record(text: &str, script: &str) {
                     dim(&clock(row.time)),
                     row.name,
                     row.pid,
-                    user_name(&row.user)
+                    user_name(&names, &row.user)
                 );
             }
         }
@@ -109,15 +111,23 @@ fn parse_event(line: &str) -> Option<Row> {
     })
 }
 
-fn user_name(uid: &str) -> String {
+// uid -> name from /etc/passwd, read once; the first name for a uid wins
+fn user_names() -> HashMap<String, String> {
     let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let mut names = HashMap::new();
     for line in passwd.lines() {
         let fields: Vec<&str> = line.split(':').collect();
-        if fields.len() > 2 && fields[2] == uid {
-            return fields[0].to_string();
+        if fields.len() > 2 {
+            names
+                .entry(fields[2].to_string())
+                .or_insert_with(|| fields[0].to_string());
         }
     }
-    uid.to_string()
+    names
+}
+
+fn user_name(names: &HashMap<String, String>, uid: &str) -> String {
+    names.get(uid).cloned().unwrap_or_else(|| uid.to_string())
 }
 
 fn parse_history_line(line: &str) -> Option<RecordRun> {
@@ -138,10 +148,11 @@ fn parse_history_line(line: &str) -> Option<RecordRun> {
 
 pub fn read_log() -> Vec<Row> {
     let text = std::fs::read_to_string(LOG_FILE).unwrap_or_default();
+    let names = user_names();
     let mut rows = Vec::new();
     for line in text.lines() {
         if let Some(mut row) = parse_event(line) {
-            row.user = user_name(&row.user);
+            row.user = user_name(&names, &row.user);
             rows.push(row);
         }
     }
@@ -215,8 +226,9 @@ mod tests {
     // uid 0 is always root, and an unknown uid stays a number
     #[test]
     fn test_user_name() {
-        assert_eq!(user_name("0"), "root");
-        assert_eq!(user_name("4294967295"), "4294967295");
+        let names = user_names();
+        assert_eq!(user_name(&names, "0"), "root");
+        assert_eq!(user_name(&names, "4294967295"), "4294967295");
     }
 
     // a history line comes back as a Record through the parser

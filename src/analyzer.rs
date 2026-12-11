@@ -20,10 +20,13 @@
 //!
 //! The model of one recording is a box: for each log column, either "any
 //! value" or "exactly this value", plus the time window the recording ran in.
-//! A SELECT is a conjunction of `column = value`, so it is satisfiable against
-//! a box exactly when every column is, and the check is per column.
+//! A SELECT is a conjunction of conditions. The analyzer reads `column = value`
+//! on every column and `<`, `>`, `<=`, `>=` on time (which is what DURING turns
+//! into), and ignores the rest (`!=`, and comparisons on pid). Ignoring a
+//! condition only makes the query look easier to match, so it can only turn a
+//! Skip into a Run, never the other way round.
 
-use crate::ast::Select;
+use crate::ast::{Op, Select};
 use crate::display::clock;
 
 /// The probe the compiler attaches to for the `processes` table.
@@ -396,13 +399,30 @@ fn canonical_u64(text: &str) -> Option<u64> {
 
 /// The SELECT's conditions, one per column. `Err` explains why the SELECT can
 /// never match any row, whatever was recorded.
-fn query_conditions(query: &Select, users: &Users) -> Result<[Option<String>; 4], String> {
+/// Also returns the range of times the SELECT allows, `from..=to`.
+fn query_conditions(query: &Select, users: &Users) -> Result<Wanted, String> {
     let mut wanted: [Option<String>; 4] = [None, None, None, None];
+    let (mut from, mut to) = (0u64, u64::MAX);
     for c in &query.conds {
         let column = LOG_COLUMNS
             .iter()
             .position(|name| *name == c.column)
             .expect("parser only accepts known columns");
+        if c.op != Op::Eq {
+            if column != TIME || c.op == Op::Ne {
+                continue;
+            }
+            // the parser made sure this is a number
+            let v: u64 = c.value.parse().expect("parser checks the number");
+            let never = format!("time {} {} never holds", crate::parser::op_text(c.op), v);
+            match c.op {
+                Op::Lt => to = to.min(v.checked_sub(1).ok_or(never)?),
+                Op::Gt => from = from.max(v.checked_add(1).ok_or(never)?),
+                Op::Le => to = to.min(v),
+                _ => from = from.max(v),
+            }
+            continue;
+        }
         match &wanted[column] {
             Some(old) if *old != c.value => {
                 return Err(format!(
@@ -417,6 +437,16 @@ fn query_conditions(query: &Select, users: &Users) -> Result<[Option<String>; 4]
         && canonical_u64(t).is_none()
     {
         return Err(format!("time = '{}' is not a unix time, so no row has it", t));
+    }
+    if let Some(t) = &wanted[TIME] {
+        let t: u64 = t.parse().unwrap();
+        if t < from || t > to {
+            return Err(format!("time = {} is outside the other time conditions", t));
+        }
+        (from, to) = (t, t);
+    }
+    if from > to {
+        return Err("the time conditions can never all hold".to_string());
     }
     if let Some(p) = &wanted[PID]
         && canonical_u32(p).is_none()
@@ -436,11 +466,31 @@ fn query_conditions(query: &Select, users: &Users) -> Result<[Option<String>; 4]
     {
         return Err(format!("no uid is shown as user '{}' on this machine", u));
     }
-    Ok(wanted)
+    Ok(Wanted { values: wanted, from, to })
+}
+
+/// What a SELECT asks for: an exact value per column (or any), and a time range.
+struct Wanted {
+    values: [Option<String>; 4],
+    from: u64,
+    to: u64,
+}
+
+fn range_text(from: u64, to: u64) -> String {
+    if from == to {
+        format!("at {}", clock(from))
+    } else if to == u64::MAX {
+        format!("from {} on", clock(from))
+    } else if from == 0 {
+        format!("up to {}", clock(to))
+    } else {
+        format!("between {} and {}", clock(from), clock(to))
+    }
 }
 
 /// Why `collection` cannot have kept a row matching `wanted`, or `None` if it might have.
-fn rules_out(collection: &Collection, wanted: &[Option<String>; 4], users: &Users) -> Option<String> {
+fn rules_out(collection: &Collection, query: &Wanted, users: &Users) -> Option<String> {
+    let wanted = &query.values;
     let shape = collection
         .script
         .as_deref()
@@ -468,20 +518,19 @@ fn rules_out(collection: &Collection, wanted: &[Option<String>; 4], users: &User
                 return Some(format!("kept only {} = {}", LOG_COLUMNS[column], kept));
             }
         }
-        if column == TIME && collection.script.is_some() {
-            // query_conditions already checked this parses
-            let t: u64 = want.parse().unwrap();
-            let low = collection.start.saturating_sub(CLOCK_SLACK);
-            let high = collection.end.map(|e| e.saturating_add(CLOCK_SLACK));
-            if t < low || high.is_some_and(|h| t > h) {
-                let until = collection.end.map(clock).unwrap_or_else(|| "now".to_string());
-                return Some(format!(
-                    "ran {} to {}, not at {}",
-                    clock(collection.start),
-                    until,
-                    clock(t)
-                ));
-            }
+    }
+    let (from, to) = (query.from, query.to);
+    if collection.script.is_some() && (from > 0 || to < u64::MAX) {
+        let low = collection.start.saturating_sub(CLOCK_SLACK);
+        let high = collection.end.map(|e| e.saturating_add(CLOCK_SLACK));
+        if to < low || high.is_some_and(|h| from > h) {
+            let until = collection.end.map(clock).unwrap_or_else(|| "now".to_string());
+            return Some(format!(
+                "ran {} to {}, but the query only wants times {}",
+                clock(collection.start),
+                until,
+                range_text(from, to)
+            ));
         }
     }
     None
@@ -586,12 +635,21 @@ mod tests {
         assert_eq!(shape(&compile(&record("RECORD processes FOR 5"))), Shape::anything());
     }
 
-    // the compiler turns time = X into nsecs == X, but the logged time is
+    // the compiler used to turn time = X into nsecs == X, but the logged time is
     // strftime(nsecs), so that filter says nothing exact about the time column
     #[test]
     fn test_nsecs_filter_is_not_the_time_column() {
-        let s = shape(&compile(&record("RECORD processes WHERE time = 5 FOR 5")));
-        assert_eq!(s, Shape::anything());
+        // the parser now rejects this, but old history lines may still hold it
+        let rule = Record {
+            table: "processes".to_string(),
+            conds: vec![Cond {
+                column: "time".to_string(),
+                op: Op::Eq,
+                value: "5".to_string(),
+            }],
+            seconds: 5,
+        };
+        assert_eq!(shape(&compile(&rule)), Shape::anything());
     }
 
     #[test]
@@ -761,6 +819,90 @@ mod tests {
         assert!(reason.contains("#2 RECORD processes WHERE user = 'root' FOR 30: kept only user = uid 0 (shown as 'root')"));
     }
 
+    // -- the new SELECT clauses
+
+    // != and comparisons on pid are ignored, which only ever means Run
+    #[test]
+    fn test_other_operators_are_ignored() {
+        let runs = [run("RECORD processes WHERE name = 'curl' FOR 30")];
+        assert!(!skips(&runs, "SELECT * FROM processes WHERE name != 'curl'"));
+        assert!(!skips(&runs, "SELECT * FROM processes WHERE pid > 5 AND pid < 3"));
+        // the = conditions still count
+        assert!(skips(&runs, "SELECT * FROM processes WHERE name = 'ls' AND pid > 5"));
+        assert!(skips(&runs, "SELECT * FROM processes WHERE name = 'ls' AND name != 'x'"));
+    }
+
+    #[test]
+    fn test_time_ranges() {
+        let runs = [run("RECORD processes FOR 30")]; // ran 1000..1030, padded by CLOCK_SLACK
+        let after = 1030 + CLOCK_SLACK;
+        let before = 1000 - CLOCK_SLACK;
+        assert!(!skips(&runs, &format!("SELECT * FROM processes WHERE time >= {}", after)));
+        assert!(skips(&runs, &format!("SELECT * FROM processes WHERE time > {}", after)));
+        assert!(skips(&runs, &format!("SELECT * FROM processes WHERE time >= {}", after + 1)));
+        assert!(!skips(&runs, &format!("SELECT * FROM processes WHERE time <= {}", before)));
+        assert!(skips(&runs, &format!("SELECT * FROM processes WHERE time < {}", before)));
+        assert!(!skips(&runs, "SELECT * FROM processes WHERE time > 1 AND time < 99999"));
+        assert!(skips(&runs, "SELECT * FROM processes WHERE time > 5000 AND time < 9000"));
+        // the range can never hold, whatever was recorded
+        assert!(skips(&runs, "SELECT * FROM processes WHERE time > 1020 AND time < 1010"));
+        assert!(skips(&runs, "SELECT * FROM processes WHERE time > 1020 AND time < 1021"));
+        assert!(!skips(&runs, "SELECT * FROM processes WHERE time > 1020 AND time < 1022"));
+        assert!(skips(&runs, "SELECT * FROM processes WHERE time < 0"));
+        assert!(skips(&runs, "SELECT * FROM processes WHERE time > 18446744073709551615"));
+        assert!(!skips(&runs, "SELECT * FROM processes WHERE time <= 18446744073709551615"));
+        // = and a range together
+        assert!(!skips(&runs, "SELECT * FROM processes WHERE time = 1015 AND time > 1010"));
+        assert!(skips(&runs, "SELECT * FROM processes WHERE time = 1015 AND time > 1015"));
+        // the edges themselves are allowed
+        assert!(!skips(&runs, "SELECT * FROM processes WHERE time = 1015 AND time >= 1015"));
+        assert!(!skips(&runs, "SELECT * FROM processes WHERE time = 1015 AND time <= 1015"));
+        assert!(!skips(&runs, "SELECT * FROM processes WHERE time >= 1015 AND time <= 1015"));
+        assert!(skips(&runs, "SELECT * FROM processes WHERE time = 1015 AND time < 1015"));
+
+        // an unfinished recording may have rows from any later time
+        let mut open = run("RECORD processes FOR 30");
+        open.end = None;
+        assert!(!skips(&[open.clone()], "SELECT * FROM processes WHERE time > 99999999"));
+        assert!(skips(&[open], &format!("SELECT * FROM processes WHERE time < {}", before)));
+        // and an unknown one at any time at all
+        assert!(!skips(&[Collection::unknown("?")], "SELECT * FROM processes WHERE time > 99999999"));
+    }
+
+    // DURING turns into time >= now - n, so an old recording is ruled out
+    #[test]
+    fn test_during_skips_old_recordings() {
+        let runs = [run("RECORD processes FOR 30")]; // ran 1000..1030
+        let ask = |text: &str, now: u64| {
+            let q = interpreter::resolve_during(&select(text), now);
+            matches!(analyze(&runs, &q, &users()), Verdict::Skip { .. })
+        };
+        let hour_later = 1030 + 3600;
+        assert!(ask("SELECT * FROM processes DURING LAST 10 MINUTES", hour_later));
+        assert!(!ask("SELECT * FROM processes DURING LAST 2 HOURS", hour_later));
+        // within the clock slack, it has to run
+        assert!(!ask("SELECT * FROM processes DURING LAST 1 MINUTE", 1030 + 60));
+        let Verdict::Skip { reason } = analyze(
+            &runs,
+            &interpreter::resolve_during(&select("SELECT * FROM processes DURING LAST 10 MINUTES"), hour_later),
+            &users(),
+        ) else {
+            panic!("expected a skip");
+        };
+        assert!(reason.contains("ran 1970-01-01 00:16:40 to 1970-01-01 00:17:10, but the query only wants times from"), "{}", reason);
+    }
+
+    // a skipped COUNT still answers 0, and GROUP BY etc. don't change the verdict
+    #[test]
+    fn test_skip_with_count() {
+        let runs = [run("RECORD processes WHERE name = 'curl' FOR 30")];
+        let q = select("SELECT COUNT(*) FROM processes WHERE name = 'ls'");
+        assert!(matches!(analyze(&runs, &q, &users()), Verdict::Skip { .. }));
+        assert_eq!(interpreter::run(&q, &[]).rows, vec![vec!["0"]]);
+        assert!(skips(&runs, "SELECT name, COUNT(*) FROM processes WHERE name = 'ls' GROUP BY name ORDER BY count DESC LIMIT 3"));
+        assert!(!skips(&runs, "SELECT name, COUNT(*) FROM processes GROUP BY name ORDER BY count DESC LIMIT 3"));
+    }
+
     // -- soundness: a Skip must never hide a row the interpreter would return
 
     struct Rng(u64);
@@ -797,7 +939,22 @@ mod tests {
                 rng.pick(&["root", "alice", "bob", "shadow", "4242", "1000", "nobody"])
             ),
             2 => format!("user = '{}'", rng.pick(&UIDS)),
-            _ => format!("time = {}", 990 + rng.below(80)),
+            _ if !for_query => format!("name = '{}'", rng.pick(&NAMES)),
+            _ => {
+                // every operator, on every column it is allowed on
+                let ops = ["=", "!=", "<", ">", "<=", ">="];
+                match rng.below(4) {
+                    0 => format!("time {} {}", rng.pick(&ops), 990 + rng.below(80)),
+                    1 => format!("pid {} {}", rng.pick(&ops), rng.pick(&PIDS)),
+                    2 => format!("name != '{}'", rng.pick(&NAMES)),
+                    // near the edges of the padded windows, and the extremes
+                    _ => format!(
+                        "time {} {}",
+                        rng.pick(&ops[2..]),
+                        rng.pick(&["0", "650", "700", "720", "1340", "1370", "1400", "18446744073709551615"])
+                    ),
+                }
+            }
         }
     }
 
@@ -885,5 +1042,80 @@ mod tests {
             "{} queries: {} skipped (all sound), {} run that came back empty",
             trials, skipped, empty_runs
         );
+    }
+
+    // the same check with every SELECT clause: a skipped query must give
+    // exactly what it would give on an empty log
+    #[test]
+    fn test_skip_is_sound_with_every_clause() {
+        let users = users();
+        let mut rng = Rng(0x5eed_1234_abcd_0002);
+        let shapes = [
+            "SELECT * FROM processes",
+            "SELECT COUNT(*) FROM processes",
+            "SELECT name, COUNT(*) FROM processes",
+            "SELECT user, name FROM processes",
+        ];
+        let tails = [
+            "",
+            " GROUP BY name",
+            " GROUP BY name, user",
+            " ORDER BY time DESC LIMIT 3",
+            " GROUP BY name ORDER BY count DESC LIMIT 2",
+            " GROUP BY user, name ORDER BY name",
+            " LIMIT 1",
+        ];
+        let (mut skipped, mut trials) = (0, 0);
+        for _ in 0..300 {
+            let mut collections = Vec::new();
+            let mut rows = Vec::new();
+            for _ in 0..rng.below(4) {
+                let text = format!("RECORD processes{} FOR 30", random_where(&mut rng, false));
+                let rule = record(&text);
+                let start = 1000 + rng.below(40) as u64;
+                let end = if rng.below(5) == 0 { None } else { Some(start + rng.below(30) as u64) };
+                for _ in 0..40 {
+                    let comm = truncate(rng.pick(&NAMES), NAME_MAX).to_string();
+                    let pid = rng.pick(&PIDS[..3]);
+                    let uid = rng.pick(&UIDS);
+                    let span = end.unwrap_or(start + 60) - start + 1;
+                    let time = start + rng.next() % span;
+                    if kernel_keeps(&rule, &comm, pid, uid, &mut rng) {
+                        rows.push(Row {
+                            time,
+                            pid: pid.parse().unwrap(),
+                            name: comm,
+                            user: users.name_of(uid.parse().unwrap()),
+                        });
+                    }
+                }
+                collections.push(Collection { label: text, script: Some(compile(&rule)), start, end });
+            }
+            for _ in 0..25 {
+                let text = format!(
+                    "{}{}{}",
+                    rng.pick(&shapes),
+                    random_where(&mut rng, true),
+                    rng.pick(&tails)
+                );
+                let Some(Stmt::Select(query)) = parse(&text) else {
+                    continue; // e.g. a GROUP BY that doesn't fit the columns
+                };
+                trials += 1;
+                if let Verdict::Skip { reason } = analyze(&collections, &query, &users) {
+                    skipped += 1;
+                    assert_eq!(
+                        interpreter::run(&query, &rows),
+                        interpreter::run(&query, &[]),
+                        "unsound skip\nquery: {}\nreason: {}",
+                        text,
+                        reason
+                    );
+                }
+            }
+        }
+        assert!(trials > 2000, "only {} queries parsed", trials);
+        assert!(skipped > trials / 5, "only {} of {} skipped", skipped, trials);
+        eprintln!("{} queries with every clause: {} skipped (all sound)", trials, skipped);
     }
 }

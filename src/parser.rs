@@ -6,8 +6,11 @@ enum Token {
     Str(String), // things in quotes like where name = 'curl'
     Num(u64),
     Equals,
+    Op(Op), // != < > <= >=
     Comma,
     Star,
+    Open,
+    Close,
 }
 
 struct Parser {
@@ -29,6 +32,16 @@ impl Parser {
 
     fn expect(&mut self, want: Token) -> Option<()> {
         if self.next()? == want { Some(()) } else { None }
+    }
+
+    // moves past the keyword if it is next
+    fn eat(&mut self, keyword: &str) -> bool {
+        if self.peek() == Some(Token::Word(keyword.to_string())) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
     }
 
     fn word(&mut self) -> Option<String> {
@@ -53,22 +66,50 @@ impl Parser {
         }
     }
 
+    fn op(&mut self) -> Option<Op> {
+        match self.next()? {
+            Token::Equals => Some(Op::Eq),
+            Token::Op(op) => Some(op),
+            _ => None,
+        }
+    }
+
     fn parse_cond(&mut self) -> Option<Cond> {
         let column = self.word()?;
-        self.expect(Token::Equals)?;
+        let op = self.op()?;
         let value = self.value()?;
-        let condition = Cond { column, value };
+        let condition = Cond { column, op, value };
         Some(condition)
     }
 
     fn parse_conds(&mut self) -> Option<Vec<Cond>> {
         let mut conds = Vec::new();
         conds.push(self.parse_cond()?);
-        while self.peek() == Some(Token::Word("AND".to_string())) {
-            self.next();
+        while self.eat("AND") {
             conds.push(self.parse_cond()?);
         }
         Some(conds)
+    }
+
+    // a column name, or COUNT(*) which is called "count"
+    fn parse_item(&mut self) -> Option<String> {
+        if self.eat("COUNT") {
+            self.expect(Token::Open)?;
+            self.expect(Token::Star)?;
+            self.expect(Token::Close)?;
+            Some("count".to_string())
+        } else {
+            self.word()
+        }
+    }
+
+    fn parse_list(&mut self) -> Option<Vec<String>> {
+        let mut items = vec![self.parse_item()?];
+        while self.peek() == Some(Token::Comma) {
+            self.next();
+            items.push(self.parse_item()?);
+        }
+        Some(items)
     }
 
     fn parse_columns(&mut self) -> Option<Vec<String>> {
@@ -81,15 +122,7 @@ impl Parser {
                 "user".to_string(),
             ])
         } else {
-            let mut columns = Vec::new();
-            let mut column = self.word()?;
-            columns.push(column);
-            while self.peek() == Some(Token::Comma) {
-                self.next();
-                column = self.word()?;
-                columns.push(column);
-            }
-            Some(columns)
+            self.parse_list()
         }
     }
 
@@ -97,8 +130,7 @@ impl Parser {
         self.expect(Token::Word("RECORD".to_string()))?;
         let table = self.word()?;
         let mut conds = Vec::new();
-        if self.peek() == Some(Token::Word("WHERE".to_string())) {
-            self.next();
+        if self.eat("WHERE") {
             conds = self.parse_conds()?;
         }
         self.expect(Token::Word("FOR".to_string()))?;
@@ -115,16 +147,63 @@ impl Parser {
         let columns = self.parse_columns()?;
         self.expect(Token::Word("FROM".to_string()))?;
         let table = self.word()?;
+        let mut during = None;
+        if self.eat("DURING") {
+            self.expect(Token::Word("LAST".to_string()))?;
+            let n = self.num()?;
+            let unit = unit_seconds(&self.word()?)?;
+            during = Some(n.checked_mul(unit)?);
+        }
         let mut conds = Vec::new();
-        if self.peek() == Some(Token::Word("WHERE".to_string())) {
-            self.next();
+        if self.eat("WHERE") {
             conds = self.parse_conds()?;
+        }
+        let mut group_by = Vec::new();
+        if self.eat("GROUP") {
+            self.expect(Token::Word("BY".to_string()))?;
+            group_by = self.parse_list()?;
+        }
+        let mut order_by = None;
+        if self.eat("ORDER") {
+            self.expect(Token::Word("BY".to_string()))?;
+            // ORDER BY count works as well as ORDER BY COUNT(*)
+            let column = if self.peek() == Some(Token::Word("COUNT".to_string()))
+                && self.tokens.get(self.pos + 1) != Some(&Token::Open)
+            {
+                self.next();
+                "count".to_string()
+            } else {
+                self.parse_item()?
+            };
+            let desc = self.eat("DESC");
+            if !desc {
+                self.eat("ASC");
+            }
+            order_by = Some(Order { column, desc });
+        }
+        let mut limit = None;
+        if self.eat("LIMIT") {
+            limit = Some(self.num()? as usize);
         }
         Some(Select {
             columns,
             table,
+            during,
             conds,
+            group_by,
+            order_by,
+            limit,
         })
+    }
+}
+
+fn unit_seconds(unit: &str) -> Option<u64> {
+    match unit {
+        "SECOND" | "SECONDS" => Some(1),
+        "MINUTE" | "MINUTES" => Some(60),
+        "HOUR" | "HOURS" => Some(3600),
+        "DAY" | "DAYS" => Some(86400),
+        _ => None,
     }
 }
 
@@ -145,6 +224,24 @@ fn tokenize(text: &str) -> Option<Vec<Token>> {
         } else if c == '*' {
             tokens.push(Token::Star);
             i += 1;
+        } else if c == '(' {
+            tokens.push(Token::Open);
+            i += 1;
+        } else if c == ')' {
+            tokens.push(Token::Close);
+            i += 1;
+        } else if c == '<' || c == '>' || c == '!' {
+            let with_eq = chars.get(i + 1) == Some(&'=');
+            let op = match (c, with_eq) {
+                ('<', false) => Op::Lt,
+                ('<', true) => Op::Le,
+                ('>', false) => Op::Gt,
+                ('>', true) => Op::Ge,
+                ('!', true) => Op::Ne,
+                _ => return None, // a ! on its own
+            };
+            tokens.push(Token::Op(op));
+            i += if with_eq { 2 } else { 1 };
         } else if c.is_alphabetic() {
             let mut word = String::new();
             while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
@@ -187,9 +284,25 @@ fn tokenize(text: &str) -> Option<Vec<Token>> {
 }
 
 const COLUMNS: [&str; 4] = ["time", "pid", "name", "user"];
-const KEYWORDS: [&str; 6] = ["RECORD", "SELECT", "FROM", "WHERE", "AND", "FOR"];
+const KEYWORDS: &[&str] = &[
+    "RECORD", "SELECT", "FROM", "WHERE", "AND", "FOR", "DURING", "LAST", "SECOND", "SECONDS",
+    "MINUTE", "MINUTES", "HOUR", "HOURS", "DAY", "DAYS", "GROUP", "BY", "ORDER", "ASC", "DESC",
+    "LIMIT", "COUNT",
+];
 
-pub fn parse(text: &str) -> Option<Stmt> {
+pub fn op_text(op: Op) -> &'static str {
+    match op {
+        Op::Eq => "=",
+        Op::Ne => "!=",
+        Op::Lt => "<",
+        Op::Gt => ">",
+        Op::Le => "<=",
+        Op::Ge => ">=",
+    }
+}
+
+// the grammar only, names and meaning are checked after
+fn parse_grammar(text: &str) -> Option<Stmt> {
     let tokens = tokenize(text)?;
     let mut p = Parser { tokens, pos: 0 };
 
@@ -202,33 +315,116 @@ pub fn parse(text: &str) -> Option<Stmt> {
     if p.pos != p.tokens.len() {
         return None;
     }
-
-    let ok = match &stmt {
-        Stmt::Record(r) => known_names(&r.table, &r.conds, &[]),
-        Stmt::Select(s) => known_names(&s.table, &s.conds, &s.columns),
-    };
-    if !ok {
-        return None;
-    }
-
     Some(stmt)
 }
 
-fn known_names(table: &str, conds: &[Cond], columns: &[String]) -> bool {
+pub fn parse(text: &str) -> Option<Stmt> {
+    let stmt = parse_grammar(text)?;
+    check(&stmt).ok()?;
+    Some(stmt)
+}
+
+fn unknown_column(column: &str) -> String {
+    format!(
+        "unknown column '{}', the columns are time, pid, name, user",
+        column
+    )
+}
+
+fn check_table(table: &str) -> Result<(), String> {
     if table != "processes" {
-        return false;
+        return Err(format!(
+            "unknown table '{}', the only table is processes",
+            table
+        ));
     }
-    for c in conds {
-        if !COLUMNS.contains(&c.column.as_str()) {
-            return false;
+    Ok(())
+}
+
+fn check_cond(c: &Cond) -> Result<(), String> {
+    if !COLUMNS.contains(&c.column.as_str()) {
+        return Err(unknown_column(&c.column));
+    }
+    if matches!(c.op, Op::Lt | Op::Gt | Op::Le | Op::Ge) {
+        let op = op_text(c.op);
+        if c.column == "name" || c.column == "user" {
+            return Err(format!("{} is text, so it only works with = and !=", c.column));
+        }
+        if c.value.parse::<u64>().is_err() {
+            return Err(format!(
+                "{} {} needs a whole number, like {} {} 100",
+                c.column, op, c.column, op
+            ));
         }
     }
-    for c in columns {
-        if !COLUMNS.contains(&c.as_str()) {
-            return false;
+    Ok(())
+}
+
+// what the grammar can't catch: unknown names, and clauses that don't fit together
+fn check(stmt: &Stmt) -> Result<(), String> {
+    match stmt {
+        Stmt::Record(r) => {
+            check_table(&r.table)?;
+            for c in &r.conds {
+                check_cond(c)?;
+                if c.column == "time" {
+                    return Err("time can't be filtered while recording, use DURING or WHERE time in a SELECT".to_string());
+                }
+                if c.op != Op::Eq {
+                    return Err(format!(
+                        "RECORD only filters with =, put {} {} in a SELECT instead",
+                        c.column,
+                        op_text(c.op)
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Stmt::Select(s) => {
+            check_table(&s.table)?;
+            for c in &s.conds {
+                check_cond(c)?;
+            }
+            for column in s.columns.iter().chain(&s.group_by) {
+                if column != "count" && !COLUMNS.contains(&column.as_str()) {
+                    return Err(unknown_column(column));
+                }
+            }
+            if s.group_by.iter().any(|c| c == "count") {
+                return Err("GROUP BY takes columns, not COUNT(*)".to_string());
+            }
+            if s.during == Some(0) {
+                return Err("DURING LAST needs a time above 0, like DURING LAST 10 MINUTES".to_string());
+            }
+            let grouped = !s.group_by.is_empty() || s.columns.iter().any(|c| c == "count");
+            if grouped {
+                for column in &s.columns {
+                    if column != "count" && !s.group_by.contains(column) {
+                        return Err(format!(
+                            "{} is not in GROUP BY, so a group has many of them: add it to GROUP BY or drop it",
+                            column
+                        ));
+                    }
+                }
+            }
+            if let Some(order) = &s.order_by {
+                let column = &order.column;
+                if grouped && column != "count" && !s.group_by.contains(column) {
+                    return Err(format!(
+                        "with GROUP BY you can only ORDER BY a grouped column or COUNT(*), not {}",
+                        column
+                    ));
+                }
+                if !grouped && column == "count" {
+                    return Err("ORDER BY COUNT(*) needs COUNT(*) or GROUP BY in the SELECT".to_string());
+                }
+                if column != "count" && !COLUMNS.contains(&column.as_str()) {
+                    return Err(unknown_column(column));
+                }
+            }
+            Ok(())
         }
     }
-    true
 }
 
 // explains why parse() said no, in words a user can act on
@@ -236,9 +432,14 @@ pub fn diagnose(text: &str) -> String {
     let tokens = match tokenize(text) {
         Some(tokens) => tokens,
         None => {
-            return "could not read that: look for an unclosed quote or a character SysQL does not use, like ; > !".to_string();
+            return "could not read that: look for an unclosed quote or a character SysQL does not use, like ; or #".to_string();
         }
     };
+    if let Some(stmt) = parse_grammar(text)
+        && let Err(why) = check(&stmt)
+    {
+        return why;
+    }
     let word = |i: usize| match tokens.get(i) {
         Some(Token::Word(w)) => Some(w.as_str()),
         _ => None,
@@ -254,38 +455,39 @@ pub fn diagnose(text: &str) -> String {
         {
             return format!("unknown table '{}', the only table is processes", table);
         }
-        if tokens.get(i + 1) == Some(&Token::Equals)
+        if matches!(tokens.get(i + 1), Some(Token::Equals) | Some(Token::Op(_)))
             && let Some(column) = word(i)
             && !COLUMNS.contains(&column)
         {
-            return format!(
-                "unknown column '{}', the columns are time, pid, name, user",
-                column
-            );
+            return unknown_column(column);
+        }
+        if matches!(word(i), Some("GROUP") | Some("ORDER")) && word(i + 1) != Some("BY") {
+            return format!("write {} BY", word(i).unwrap());
+        }
+        if word(i) == Some("DURING")
+            && !(word(i + 1) == Some("LAST")
+                && matches!(tokens.get(i + 2), Some(Token::Num(_)))
+                && word(i + 3).is_some_and(|u| unit_seconds(u).is_some()))
+        {
+            return "DURING needs LAST, a number and a unit, like DURING LAST 10 MINUTES".to_string();
         }
     }
     if word(0) == Some("SELECT") {
         let mut i = 1;
-        while let Some(column) = word(i) {
-            if column == "FROM" {
-                break;
-            }
-            if !COLUMNS.contains(&column) {
-                return format!(
-                    "unknown column '{}', the columns are time, pid, name, user",
-                    column
-                );
+        while i < tokens.len() && word(i) != Some("FROM") {
+            if let Some(column) = word(i)
+                && column != "COUNT"
+                && !COLUMNS.contains(&column)
+            {
+                return unknown_column(column);
             }
             i += 1;
-            if tokens.get(i) == Some(&Token::Comma) {
-                i += 1;
-            }
         }
     }
     if word(0) == Some("RECORD") && !tokens.contains(&Token::Word("FOR".to_string())) {
         return "RECORD needs FOR <seconds> at the end, so it knows when to stop".to_string();
     }
-    "that doesn't match the grammar, the two shapes are:\n  RECORD processes [WHERE column = value [AND ...]] FOR seconds\n  SELECT column, ... FROM processes [WHERE column = value [AND ...]]".to_string()
+    "that doesn't match the grammar, the two shapes are:\n  RECORD processes [WHERE column = value [AND ...]] FOR seconds\n  SELECT columns FROM processes [DURING LAST n MINUTES] [WHERE ...] [GROUP BY ...] [ORDER BY column [DESC]] [LIMIT n]".to_string()
 }
 
 #[cfg(test)]
@@ -339,10 +541,12 @@ mod tests {
             Some(vec![
                 Cond {
                     column: "name".to_string(),
+                    op: crate::ast::Op::Eq,
                     value: "curl".to_string()
                 },
                 Cond {
                     column: "pid".to_string(),
+                    op: crate::ast::Op::Eq,
                     value: "42".to_string()
                 },
             ])
@@ -381,10 +585,15 @@ fn test_record_select() {
         Some(Select {
             columns: vec!["pid".to_string(), "name".to_string()],
             table: "processes".to_string(),
+            during: None,
             conds: vec![Cond {
                 column: "user".to_string(),
+                op: Op::Eq,
                 value: "root".to_string()
             }],
+            group_by: vec![],
+            order_by: None,
+            limit: None,
         })
     );
 
@@ -438,10 +647,15 @@ mod edge_tests {
             Some(Select {
                 columns: vec!["pid".to_string(), "name".to_string()],
                 table: "processes".to_string(),
+                during: None,
                 conds: vec![Cond {
                     column: "pid".to_string(),
+                    op: Op::Eq,
                     value: "42".to_string()
                 }],
+                group_by: vec![],
+                order_by: None,
+                limit: None,
             })
         );
     }
@@ -458,5 +672,158 @@ mod edge_tests {
         assert!(
             parse("RECORD processes WHERE name = 'curl' AND user = 'root' FOR 86400").is_some()
         );
+    }
+}
+
+#[cfg(test)]
+mod clause_tests {
+    use super::*;
+
+    fn select(text: &str) -> Select {
+        match parse(text) {
+            Some(Stmt::Select(s)) => s,
+            other => panic!("not a SELECT: {} gave {:?}", text, other),
+        }
+    }
+
+    #[test]
+    fn test_operators() {
+        assert_eq!(
+            tokenize("< > <= >= != ="),
+            Some(vec![
+                Token::Op(Op::Lt),
+                Token::Op(Op::Gt),
+                Token::Op(Op::Le),
+                Token::Op(Op::Ge),
+                Token::Op(Op::Ne),
+                Token::Equals,
+            ])
+        );
+        assert_eq!(tokenize("pid ! 5"), None);
+        assert_eq!(tokenize("pid>5"), tokenize("pid > 5"));
+        let s = select("SELECT pid FROM processes WHERE pid >= 10 AND name != 'ls' AND time < 5");
+        let ops: Vec<Op> = s.conds.iter().map(|c| c.op).collect();
+        assert_eq!(ops, vec![Op::Ge, Op::Ne, Op::Lt]);
+        assert_eq!(s.conds[0].value, "10");
+    }
+
+    // < and > only make sense on numbers
+    #[test]
+    fn test_operator_rules() {
+        assert!(parse("SELECT * FROM processes WHERE name < 'b'").is_none());
+        assert!(parse("SELECT * FROM processes WHERE user >= 'root'").is_none());
+        assert!(parse("SELECT * FROM processes WHERE pid > 'x'").is_none());
+        assert!(parse("SELECT * FROM processes WHERE pid > '42'").is_some());
+        assert!(parse("SELECT * FROM processes WHERE user != 'root'").is_some());
+        assert!(parse("SELECT * FROM processes WHERE time >= 0").is_some());
+    }
+
+    // RECORD stays = only, and cannot filter on time
+    #[test]
+    fn test_record_rules() {
+        assert!(parse("RECORD processes WHERE pid > 5 FOR 5").is_none());
+        assert!(parse("RECORD processes WHERE name != 'ls' FOR 5").is_none());
+        assert!(parse("RECORD processes WHERE time = 5 FOR 5").is_none());
+        assert!(parse("RECORD processes WHERE pid = 5 FOR 5").is_some());
+        assert!(parse("RECORD processes DURING LAST 5 MINUTES FOR 5").is_none());
+    }
+
+    #[test]
+    fn test_during() {
+        assert_eq!(select("SELECT * FROM processes DURING LAST 10 MINUTES").during, Some(600));
+        assert_eq!(select("SELECT * FROM processes during last 1 hour").during, Some(3600));
+        assert_eq!(select("SELECT * FROM processes DURING LAST 30 SECONDS").during, Some(30));
+        assert_eq!(select("SELECT * FROM processes DURING LAST 2 DAYS").during, Some(172800));
+        let s = select("SELECT name FROM processes DURING LAST 5 MINUTES WHERE user = 'root'");
+        assert_eq!((s.during, s.conds.len()), (Some(300), 1));
+        assert!(parse("SELECT * FROM processes DURING LAST 0 MINUTES").is_none());
+        assert!(parse("SELECT * FROM processes DURING LAST 5 WEEKS").is_none());
+        assert!(parse("SELECT * FROM processes DURING LAST MINUTES").is_none());
+        assert!(parse("SELECT * FROM processes DURING 5 MINUTES").is_none());
+        // too big to count in seconds
+        assert!(parse("SELECT * FROM processes DURING LAST 18446744073709551615 DAYS").is_none());
+        // it goes before WHERE, like in the proposal
+        assert!(parse("SELECT * FROM processes WHERE pid = 1 DURING LAST 5 MINUTES").is_none());
+    }
+
+    #[test]
+    fn test_count_and_group_by() {
+        let s = select("SELECT name, COUNT(*) FROM processes GROUP BY name");
+        assert_eq!(s.columns, vec!["name", "count"]);
+        assert_eq!(s.group_by, vec!["name"]);
+        assert_eq!(select("SELECT count(*) FROM processes").columns, vec!["count"]);
+        assert_eq!(select("SELECT COUNT ( * ) FROM processes").columns, vec!["count"]);
+        assert_eq!(select("SELECT name, user, COUNT(*) FROM processes GROUP BY name, user").group_by.len(), 2);
+        assert!(parse("SELECT name FROM processes GROUP BY name").is_some());
+        assert!(parse("SELECT COUNT(*), name FROM processes GROUP BY name").is_some());
+        // a column outside GROUP BY has many values per group
+        assert!(parse("SELECT name, pid, COUNT(*) FROM processes GROUP BY name").is_none());
+        assert!(parse("SELECT name, COUNT(*) FROM processes").is_none());
+        assert!(parse("SELECT * FROM processes GROUP BY name").is_none());
+        assert!(parse("SELECT COUNT(*) FROM processes GROUP BY count").is_none());
+        assert!(parse("SELECT COUNT(*) FROM processes GROUP BY shoe").is_none());
+        assert!(parse("SELECT COUNT FROM processes").is_none());
+        assert!(parse("SELECT COUNT(pid) FROM processes").is_none());
+        assert!(parse("SELECT name, COUNT(*) FROM processes GROUP name").is_none());
+    }
+
+    #[test]
+    fn test_order_by_and_limit() {
+        let s = select("SELECT name FROM processes ORDER BY time DESC LIMIT 5");
+        assert_eq!(s.order_by, Some(Order { column: "time".to_string(), desc: true }));
+        assert_eq!(s.limit, Some(5));
+        let asc = select("SELECT name FROM processes ORDER BY pid ASC");
+        assert!(!asc.order_by.unwrap().desc);
+        let by = |text: &str| select(text).order_by.unwrap().column;
+        assert_eq!(by("SELECT name, COUNT(*) FROM processes GROUP BY name ORDER BY COUNT(*) DESC"), "count");
+        assert_eq!(by("SELECT name, COUNT(*) FROM processes GROUP BY name ORDER BY count DESC"), "count");
+        // sorting by the count is fine even if the count isn't shown
+        assert!(parse("SELECT name FROM processes GROUP BY name ORDER BY count DESC").is_some());
+        assert_eq!(select("SELECT * FROM processes LIMIT 0").limit, Some(0));
+        assert!(parse("SELECT name, COUNT(*) FROM processes GROUP BY name ORDER BY pid").is_none());
+        assert!(parse("SELECT name FROM processes ORDER BY count").is_none());
+        assert!(parse("SELECT name FROM processes ORDER BY shoe").is_none());
+        assert!(parse("SELECT name FROM processes ORDER time").is_none());
+        assert!(parse("SELECT name FROM processes LIMIT").is_none());
+        assert!(parse("SELECT name FROM processes LIMIT 'five'").is_none());
+        assert!(parse("SELECT name FROM processes LIMIT 5 ORDER BY pid").is_none());
+        assert!(parse("SELECT name FROM processes ORDER BY pid DESC ASC").is_none());
+    }
+
+    // every clause at once, in order
+    #[test]
+    fn test_everything() {
+        let s = select(
+            "SELECT user, COUNT(*) FROM processes DURING LAST 1 HOUR WHERE pid > 100 AND name != 'bash' GROUP BY user ORDER BY COUNT(*) DESC LIMIT 3",
+        );
+        assert_eq!(s.during, Some(3600));
+        assert_eq!(s.conds.len(), 2);
+        assert_eq!(s.group_by, vec!["user"]);
+        assert_eq!(s.limit, Some(3));
+    }
+
+    // the messages say what to fix
+    #[test]
+    fn test_diagnose_new_clauses() {
+        let says = |text: &str, part: &str| {
+            let why = diagnose(text);
+            assert!(why.contains(part), "{} gave: {}", text, why);
+        };
+        says("SELECT * FROM processes WHERE name > 'a'", "only works with = and !=");
+        says("SELECT * FROM processes WHERE pid > 'x'", "needs a whole number");
+        says("RECORD processes WHERE pid > 5 FOR 5", "RECORD only filters with =");
+        says("RECORD processes WHERE time = 5 FOR 5", "time can't be filtered while recording");
+        says("SELECT name, pid, COUNT(*) FROM processes GROUP BY name", "pid is not in GROUP BY");
+        says("SELECT name, COUNT(*) FROM processes GROUP BY name ORDER BY pid", "only ORDER BY a grouped column");
+        says("SELECT name FROM processes ORDER BY count", "needs COUNT(*)");
+        says("SELECT * FROM processes DURING LAST 0 MINUTES", "above 0");
+        says("SELECT * FROM processes DURING LAST 5 WEEKS", "DURING needs LAST");
+        says("SELECT * FROM processes GROUP name", "write GROUP BY");
+        says("SELECT * FROM processes ORDER pid", "write ORDER BY");
+        says("SELECT shoe, COUNT(*) FROM processes GROUP BY shoe", "unknown column 'shoe'");
+        says("SELECT * FROM processes WHERE shoe > 5", "unknown column 'shoe'");
+        says("SELECT * FROM processes WHERE pid = 1; ls", "unclosed quote");
+        says("SELECT * FROM processes LIMIT 5 ORDER BY pid", "doesn't match the grammar");
+        says("SELECT * FROM bananas", "unknown table 'bananas'");
     }
 }
