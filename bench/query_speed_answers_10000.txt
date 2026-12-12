@@ -1,0 +1,71 @@
+== sysql_filtered Q1
+│ 2026-12-12 01:39:12 │ 1355045 │ shrayarora │
+│ 2026-12-12 01:39:12 │ 1355565 │ shrayarora │
+│ 2026-12-12 01:39:13 │ 1356085 │ shrayarora │
+│ 2026-12-12 01:39:14 │ 1356605 │ shrayarora │
+│ 2026-12-12 01:39:14 │ 1357125 │ shrayarora │
+│ 2026-12-12 01:39:15 │ 1357645 │ shrayarora │
+│ 2026-12-12 01:39:15 │ 1358165 │ shrayarora │
+│ 2026-12-12 01:39:16 │ 1358685 │ shrayarora │
+│ 2026-12-12 01:39:16 │ 1359205 │ shrayarora │
+│ 2026-12-12 01:39:17 │ 1359725 │ shrayarora │
+└─────────────────────┴─────────┴────────────┘
+(20 rows)
+== sysql_all Q1
+│ 2026-12-12 01:39:12 │ 1355045 │ shrayarora │
+│ 2026-12-12 01:39:12 │ 1355565 │ shrayarora │
+│ 2026-12-12 01:39:13 │ 1356085 │ shrayarora │
+│ 2026-12-12 01:39:14 │ 1356605 │ shrayarora │
+│ 2026-12-12 01:39:14 │ 1357125 │ shrayarora │
+│ 2026-12-12 01:39:15 │ 1357645 │ shrayarora │
+│ 2026-12-12 01:39:15 │ 1358165 │ shrayarora │
+│ 2026-12-12 01:39:16 │ 1358685 │ shrayarora │
+│ 2026-12-12 01:39:16 │ 1359205 │ shrayarora │
+│ 2026-12-12 01:39:17 │ 1359725 │ shrayarora │
+└─────────────────────┴─────────┴────────────┘
+(20 rows)
+== osquery Q1
+time|pid|uid
+1797039547|1349845|501
+1797039547|1350365|501
+1797039548|1350885|501
+1797039548|1351405|501
+1797039549|1351925|501
+1797039549|1352445|501
+1797039550|1352965|501
+== sysql_all Q2
+┌───────┬───────┐
+│ name  │ count │
+├───────┼───────┤
+│ true  │ 9980  │
+│ bc    │ 100   │
+│ sleep │ 100   │
+│ curl  │ 20    │
+│ grep  │ 2     │
+└───────┴───────┘
+(5 rows)
+== osquery Q2
+path|c
+/usr/bin/gnutrue|9980
+/usr/lib/cargo/bin/coreutils/sleep|107
+/usr/bin/bc|100
+/usr/bin/curl|20
+/usr/bin/grep|8
+== sysql_filtered Q3
+● answered without reading events.log, no recording could have kept a matching row:
+  #1 RECORD processes WHERE name = 'curl' FOR 43: ran 2026-12-12 01:39:06 to 2026-12-12 01:39:49, but the query only wants times up to 2026-12-12 00:39:05
+┌──────┬─────┬──────┐
+│ time │ pid │ user │
+├──────┼─────┼──────┤
+└──────┴─────┴──────┘
+(0 rows)
+== sysql_all Q3
+● answered without reading events.log, no recording could have kept a matching row:
+  #1 RECORD processes FOR 43: ran 2026-12-12 01:39:06 to 2026-12-12 01:39:49, but the query only wants times up to 2026-12-12 00:39:05
+┌──────┬─────┬──────┐
+│ time │ pid │ user │
+├──────┼─────┼──────┤
+└──────┴─────┴──────┘
+(0 rows)
+== osquery Q3
+

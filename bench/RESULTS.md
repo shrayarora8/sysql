@@ -86,6 +86,84 @@ osquery and SysQL unfiltered recorded the same workload at the same time, so Sys
 - The kernel reported audit records it could not deliver: 188,796 of them during the 50,000 run (`kauditd_printk_skb ... callbacks suppressed` in `dmesg`). osquery takes records off the kernel's audit queue more slowly than they arrive during a long burst, the queue fills, and the kernel discards the rest.
 - SysQL kept every event in every run, filtered or not. Its path out of the kernel (eBPF buffer, bpftrace, a pipe) handled the full burst rate.
 
+## 7. The CI story (`ci_story.sh`, 3 runs, median)
+
+The use case. A CI job runs a build. An attacker has added one line that sends secrets out with
+`curl`, as in the Codecov attack (2021, unnoticed for 2 months) and tj-actions (March 2025,
+23,000+ repositories, caught because something noticed an unexpected outbound connection).
+The person who owns the CI machine runs, next to every job:
+
+```
+RECORD processes WHERE name = 'curl' FOR 3600
+RECORD COUNT(*) FROM processes GROUP BY name FOR 3600
+```
+
+The first keeps a row for every curl. The second keeps only how many times each program ran,
+which is a fingerprint of the job: a new name in it, or a jump in a count, means the build changed.
+
+The stand-in job runs 20 curls (to a closed local port) among other programs.
+"normal" is 10,000 program starts, "busy" is 100,000 (a big build with many short commands).
+
+| job | watcher | CPU used by the watcher | job time | curls found | `true` counted |
+|---|---|---|---|---|---|
+| normal | nobody | - | 26.88 s | - | - |
+| normal | SysQL, `WHERE name = 'curl'` | 0.039 s | 27.15 s | 20/20 | - |
+| normal | SysQL, `COUNT(*) GROUP BY name` | 0.028 s | 26.88 s | 20/20 | 9,980/9,980 |
+| normal | osquery | 1.090 s | 27.18 s | 20/20 | 9,980/9,980 |
+| busy | nobody | - | 22.99 s | - | - |
+| busy | SysQL, `WHERE name = 'curl'` | 0.019 s | 22.86 s | 20/20 | - |
+| busy | SysQL, `COUNT(*) GROUP BY name` | 0.025 s | 22.29 s | 20/20 | 99,980/99,980 |
+| busy | osquery | 3.410 s | 25.33 s | **9/20** (1, 9, 16) | 49,503/99,980 |
+| busy | osquery, watchdog off | 2.824 s | 24.59 s | **8/20** (7, 8, 13) | 42,777/99,980 |
+
+- SysQL caught every curl in every run and counted every program exactly. osquery used 28 to 180
+  times more CPU, and on the busy job it missed about half the curls. In a real attack, a missed
+  curl is the one line that mattered.
+- Turning osquery's watchdog off doesn't fix it, so the loss isn't osquery killing itself. It's the
+  kernel's audit queue overflowing (section 6), which Red Hat and AWS both document.
+- The job takes the same time with or without SysQL (the differences are noise, under 3%). With
+  osquery the busy job was about 10% slower.
+- The count rows show the second idea: 100,000 program starts, and only the 5 or so lines of
+  totals ever leave the kernel, yet the totals are exact.
+
+## 8. Query speed (`query_speed.sh`, median of 10 after 1 warm-up)
+
+Both tools record the same job (N program starts, 20 of them curl, at a rate where osquery keeps
+everything, so both have the same data), then answer the same three questions:
+
+- Q1 "did curl run, when, and as whom": `SELECT time, pid, user FROM processes WHERE name = 'curl'`
+- Q2 "what ran most": `SELECT name, COUNT(*) FROM processes GROUP BY name ORDER BY count DESC LIMIT 5`
+- Q3 Q1 for an hour before recording started (the answer is empty)
+
+SysQL answers from two folders: one that recorded everything, one that recorded
+`WHERE name = 'curl'`. osquery is asked the same questions in its own SQL on `process_events`.
+
+| events | question | SysQL, filtered recording | SysQL, everything recorded | osquery |
+|---|---|---|---|---|
+| 10,000 | Q1 | 1.2 ms | 2.4 ms | 335 ms |
+| 10,000 | Q2 | - | 3.3 ms | 337 ms |
+| 10,000 | Q3 | 1.0 ms (skipped) | 0.7 ms (skipped) | 337 ms |
+| 100,000 | Q1 | 1.2 ms | 15.6 ms | 1,141 ms |
+| 100,000 | Q2 | - | 17.0 ms | 1,084 ms |
+| 100,000 | Q3 | 1.1 ms (skipped) | 0.7 ms (skipped) | 1,074 ms |
+
+Start-up alone (a question that touches no data): SysQL 0.7 to 1.4 ms, osquery 247 ms.
+Taking start-up away, at 100,000 events osquery still needs 827 to 895 ms per question and SysQL
+15 to 16 ms on the full log, so the gap isn't just start-up. Every answer was the same in both tools
+(20 curls, the same top 5 counts, nothing for Q3). The answers are in `query_speed_answers_*.txt`.
+
+Why a plain file beats a database here:
+
+1. osquery orders its stored events by time. Q1 and Q2 are about the program name, so it reads
+   every event anyway and builds a 20-column row for each before SQL filters it. SysQL reads short
+   4-column lines.
+2. With a filtered recording there is nothing to search: the filter was compiled into the kernel
+   probe, so the log only ever held the 20 curls. That's 1.2 ms at any size.
+3. Q3 isn't searched at all. The analyzer reads the history, sees that no recording ran an hour
+   earlier, and answers empty without opening the log. osquery has to search to find out.
+
+A file scan grows with the log, so at tens of millions of rows an index would start to win.
+
 ## What this shows
 
 1. **Recording something specific costs SysQL 4x to 84x less CPU than osquery**, growing with how busy the machine is and how much the filter throws away.
@@ -98,7 +176,12 @@ osquery and SysQL unfiltered recorded the same workload at the same time, so Sys
 - One small VM and a synthetic workload (`/bin/true` in a loop). A real workload (a large build) and a longer run on a bigger machine are next.
 - osquery stores about 20 fields per event and SysQL stores 4. Section 2's 100% row shows how much of the gap comes from that.
 - How much each tool slows the workload down was within the VM's run-to-run noise (about 5%), so it is not reported as a result. Baselines without any recording: 0.05 / 0.23 / 2.29 / 12.04 / 24.34 s for 100 / 1k / 10k / 50k / 100k starts.
-- Query speed is not measured yet.
+- The CI job is a stand-in (curl to a closed local port among `/bin/true` and `/bin/date`), not a real build.
+- The CPU for `RECORD COUNT(*)` doesn't include bpftrace printing the totals when it exits. That's a few lines, so it's small.
+- For query speed, osquery is restarted with auditing off before the questions are timed, on the same database. Otherwise the questions themselves (which start programs) would add events to what it is searching. We checked the data stays frozen: 50 `true` runs stayed 50.
+- osquery stores full paths and follows links (`/bin/true` is stored as `/usr/bin/gnutrue`), so its questions use paths.
+- A tracer left over from earlier testing (a `bpftrace` on every program start) was running in the VM during sections 1 to 6. It costs every tool the same small amount per program start and isn't counted in anyone's CPU. It was stopped before sections 7 and 8.
+- The first run of section 8 at 100,000 events recorded for too short a time (the job ran slower than planned), so SysQL saw 16 of the 20 curls. The recording time was made longer and section 8 was rerun. These are the rerun's numbers.
 
 ## Rerun it (inside the Linux VM, from the repo folder)
 
@@ -122,6 +205,12 @@ bench/run_osquery.sh 10000 100
 
 ```bash
 bench/why_drops.sh 20000
+```
+
+Step 4 (about 40 minutes):
+
+```bash
+bench/run_step4.sh
 ```
 
 `run_sysql.sh` expects the binary at `~/sysql-target/release/sysql`. The osquery scripts need osquery installed (`osquery_5.24.1-1.linux_arm64.deb` from github.com/osquery/osquery/releases).

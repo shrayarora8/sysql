@@ -1,0 +1,17 @@
+events,tool,question,median_ms,startup_ms,minus_startup_ms,rows,skipped
+10000,sysql_filtered,Q1,1.2,1.4,-0.1,20,no
+10000,sysql_all,Q1,2.4,1.4,1.1,20,no
+10000,osquery,Q1,335.0,247.9,87.1,20,no
+10000,sysql_all,Q2,3.3,1.4,1.9,5,no
+10000,osquery,Q2,337.3,247.9,89.4,5,no
+10000,sysql_filtered,Q3,1.0,1.4,-0.4,0,yes
+10000,sysql_all,Q3,0.7,1.4,-0.6,0,yes
+10000,osquery,Q3,337.1,247.9,89.2,0,no
+100000,sysql_filtered,Q1,1.2,0.7,0.5,20,no
+100000,sysql_all,Q1,15.6,0.7,14.9,20,no
+100000,osquery,Q1,1141.2,246.7,894.5,20,no
+100000,sysql_all,Q2,17.0,0.7,16.3,5,no
+100000,osquery,Q2,1083.6,246.7,837.0,5,no
+100000,sysql_filtered,Q3,1.1,0.7,0.4,0,yes
+100000,sysql_all,Q3,0.7,0.7,0.1,0,yes
+100000,osquery,Q3,1074.1,246.7,827.4,0,no

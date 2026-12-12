@@ -470,3 +470,110 @@ known connections.
 - Grammar: Table = processes | connections, and the two new columns.
 - Implementation: the tracepoint and why state 2.
 - AI statement: Step 3 code and tests were written with Claude Code, then tested by Shray in the VM.
+
+## Step 4: benchmarks that tell one story (CI supply-chain attacks)
+
+### The story, with sources
+
+- **Codecov, 2021.** An attacker changed Codecov's upload script so it sent the CI machine's
+  environment variables (secrets) to the attacker's server with `curl`. It ran in customers' CI
+  for about 2 months before anyone noticed.
+  https://about.codecov.io/security-update/ and
+  https://www.rapid7.com/blog/post/2021/04/16/codecov-discloses-supply-chain-compromise/
+- **tj-actions/changed-files, March 2025.** A popular GitHub Action used by 23,000+ repositories was
+  changed to dump CI secrets. StepSecurity's Harden-Runner caught it because the job made an
+  outbound connection it had never made before.
+  https://www.stepsecurity.io/blog/harden-runner-detection-tj-actions-changed-files-action-is-compromised
+  and https://unit42.paloaltonetworks.com/github-actions-supply-chain-attack/
+- **Why the usual tool misses things.** osquery gets process events from Linux audit. When programs
+  start faster than audit's queue drains, the kernel drops events (documented by Red Hat
+  https://access.redhat.com/solutions/44602 and AWS
+  https://aws.amazon.com/premiumsupport/knowledge-center/troubleshoot-audit-backlog-errors-ec2/).
+  osquery's own docs warn about audit's performance cost:
+  https://osquery.readthedocs.io/en/latest/deployment/process-auditing/
+
+### The use case
+
+Next to every CI job, the machine's owner runs:
+
+```
+RECORD processes WHERE name = 'curl' FOR 3600
+RECORD COUNT(*) FROM processes GROUP BY name FOR 3600
+RECORD connections FOR 3600
+```
+
+After the job: `SELECT time, user FROM processes WHERE name = 'curl'` says if and when curl ran.
+`\counts` compared between two builds shows a new program name or a count that jumped.
+`SELECT remote_ip, remote_port, COUNT(*) FROM connections GROUP BY remote_ip, remote_port` shows
+every place the job connected to.
+
+Where osquery is still better: when you don't know what to look for. It records everything with
+about 20 fields and has many more tables. SysQL wins when you can write the question down before it
+happens, which is exactly the CI case: "did anything run curl or connect somewhere new".
+
+### Part A: watching the job (`bench/ci_story.sh`, 3 runs, median)
+
+| job | watcher | watcher CPU | job time | curls found |
+|---|---|---|---|---|
+| normal (10k starts) | SysQL filter | 0.039 s | 27.15 s | 20/20 |
+| normal | SysQL count | 0.028 s | 26.88 s | 20/20, every count exact |
+| normal | osquery | 1.090 s | 27.18 s | 20/20 |
+| busy (100k starts) | SysQL filter | 0.019 s | 22.86 s | 20/20 |
+| busy | SysQL count | 0.025 s | 22.29 s | 20/20, 99,980/99,980 `true` |
+| busy | osquery | 3.410 s | 25.33 s | 9/20 (runs: 1, 9, 16) |
+| busy | osquery, watchdog off | 2.824 s | 24.59 s | 8/20 (runs: 7, 8, 13) |
+
+Without any watcher the jobs take 26.88 s and 22.99 s.
+
+### Part B: answering questions (`bench/query_speed.sh`, median of 10)
+
+Same data in both tools (recorded at 1,500 starts per second, where osquery keeps everything).
+
+| events | question | SysQL filtered | SysQL everything | osquery |
+|---|---|---|---|---|
+| 100,000 | did curl run (20 rows) | 1.2 ms | 15.6 ms | 1,141 ms |
+| 100,000 | top 5 programs | - | 17.0 ms | 1,084 ms |
+| 100,000 | curl an hour before recording (0 rows) | 1.1 ms, skipped | 0.7 ms, skipped | 1,074 ms |
+| 10,000 | did curl run | 1.2 ms | 2.4 ms | 335 ms |
+
+Start-up alone: SysQL about 1 ms, osquery 247 ms. Without start-up, osquery still takes
+827 to 895 ms at 100,000 events, about 55 times SysQL's full-log time. All answers matched.
+
+### The PL reading of each result (use this in the report)
+
+- **Nothing lost, little CPU:** the compiler turns the RECORD's WHERE into the probe's filter, so
+  the check runs in the kernel before an event is copied anywhere. osquery copies every event out
+  through audit and then filters, and the copy is what overflows.
+- **Exact counts with 5 lines out:** the compiler turns `COUNT(*) GROUP BY name` into a bpftrace
+  map, so the aggregation itself runs in the kernel. The language lets the user say "I only need
+  totals" and the compiler uses it.
+- **1.2 ms at any size:** the filtered log only holds what the program asked for, again because of
+  the compiled filter.
+- **Q3 at 0.7 ms:** the analyzer reads the compiled recordings in the history, proves no recording
+  could hold a matching row, and answers without the log. This is the soundness theorem in action.
+- **The cost:** questions you didn't plan for can't be answered from a filtered recording, and
+  the analyzer will say so instead of pretending.
+
+### Mistakes found while benchmarking (honest notes)
+
+- osquery's client prints a "Connected to extension socket" line, which first counted as a row.
+- osquery kept recording while it was being timed (the timing loop starts programs), so it was
+  restarted with auditing off on the same database to freeze its data. Checked: 50 `true` stayed 50.
+- The first 100,000 query-speed run recorded for 86 s but the job took about 104 s, so SysQL
+  saw 16 of 20 curls. Recording time was made longer and the run repeated.
+- A tracer from November testing was still running in the VM during the older benchmarks.
+
+### Files
+
+- new `bench/ci_story.sh`, `bench/query_speed.sh`, `bench/run_step4.sh`
+- modified `bench/workload.sh` (`TARGET=curl`)
+- new results `bench/ci_story.csv`, `bench/query_speed.csv`, `bench/query_speed_answers_*.txt`
+- `bench/RESULTS.md` sections 7 and 8, new caveats
+
+### What to update in report.tex
+
+- Intro 1.1: the CI story with Codecov and tj-actions as the motivation.
+- Results: replace the old recording table with Part A, add Part B, keep the old drops result as
+  the "why".
+- Related work: StepSecurity Harden-Runner (watches CI network calls, a product not a language).
+- References: Codecov, tj-actions, audit backlog docs, osquery docs.
