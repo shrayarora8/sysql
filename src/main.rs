@@ -20,7 +20,11 @@ pub fn execute(text: &str) {
                 return;
             }
             let script = compiler::compile(&rule);
-            recorder::record(text, &script);
+            if rule.count {
+                recorder::count(text, &script, &rule);
+            } else {
+                recorder::record(text, &script);
+            }
         }
         Some(Stmt::Select(query)) => {
             let now = std::time::SystemTime::now()
@@ -33,6 +37,9 @@ pub fn execute(text: &str) {
                 analyzer::Verdict::Skip { reason } => {
                     // provably empty: answer without reading events.log
                     display::info(&format!("answered without reading events.log, {}", reason));
+                    if recorder::read_history().iter().any(|r| r.rule.count) {
+                        display::info("RECORD COUNT(*) keeps only counts, see them with \\counts");
+                    }
                     display::print_table(&interpreter::run(&query, &[]));
                 }
                 analyzer::Verdict::Run { .. } => {
@@ -50,6 +57,10 @@ fn collections() -> Vec<analyzer::Collection> {
     let history = recorder::read_history_full();
     let mut out = Vec::new();
     for run in &history.runs {
+        // a count recording writes nothing to events.log
+        if run.rule.count {
+            continue;
+        }
         out.push(analyzer::Collection {
             label: display::rule_text(&run.rule),
             script: Some(compiler::compile(&run.rule)),

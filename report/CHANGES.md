@@ -203,3 +203,146 @@ The compiler output and the log format are unchanged, so old `events.log` files 
   overlapping recordings note.
 - AI statement: Step 1 code and tests were written with Claude Code, then reviewed and tested by
   Shray in the VM.
+
+---
+
+## Step 2: counting inside the kernel (RECORD COUNT(*))
+
+### What changed, in one example
+
+Before, every event travelled from the kernel to SysQL and into `events.log`, and was counted
+later by a SELECT. Now you can ask the kernel to keep the tally itself:
+
+```
+sysql> RECORD COUNT(*) FROM processes GROUP BY name FOR 60
+● counting in the kernel: RECORD COUNT(*) FROM processes GROUP BY name FOR 60
+┌──────┬───────┐
+│ name │ count │
+├──────┼───────┤
+│ true │ 90000 │
+│ date │ 10002 │
+│ bash │ 1     │
+└──────┴───────┘
+✓ counted 100003 events in 61s, 3 lines left the kernel
+```
+
+That was a real 100,000-program burst in the VM (`workload.sh 100000 10`, 31 s, about 3,200
+starts per second). 100,003 events happened and **3 lines** crossed from the kernel to SysQL.
+The counts are exact: 90,000 `true` and 10,000 `date` from the workload, plus the 2 `date` calls
+the test script made to time itself, and the 1 `bash` that ran the workload.
+
+This is the proposal's **reach goal** (in-kernel GROUP BY / COUNT). It extends the thesis from
+"filter in the kernel" to "compute in the kernel". osquery can't do this by design, because it has
+to receive every event before it can count it.
+
+### Grammar (add to the report)
+
+```
+RECORD COUNT(*) FROM processes [WHERE column = value [AND ...]] [GROUP BY cols] FOR seconds
+cols = name | user | name, user | user, name
+```
+
+It reads like a SELECT that runs inside the kernel while events happen. WHERE has the same rules
+as RECORD (`=` only, no `time`).
+
+### What it compiles to
+
+```
+RECORD COUNT(*) FROM processes WHERE user = 'root' GROUP BY name FOR 15
+```
+becomes
+```
+config = { max_map_keys = 65536 }
+tracepoint:sched:sched_process_exec /uid == 0/ { @counts[comm] = count(); }
+interval:s:15 { exit(); }
+```
+
+- `@counts[comm] = count()` adds 1 to that name's tally in a kernel map (a small key/value table
+  that lives in the kernel). `GROUP BY user` is `@counts[uid]`, `GROUP BY name, user` is
+  `@counts[comm, uid]`, and no GROUP BY is one `@count`.
+- When the program exits, bpftrace prints each map entry once, like `@counts[ls, 0]: 2`. SysQL
+  reads those lines, turns uids into user names, sorts by count and prints the table.
+- **Why `count()` and not `+= 1`.** `count()` keeps one tally per CPU and adds them up when it is
+  read, so no update is lost when 4 CPUs count at the same moment. A shared `+= 1` can lose
+  updates under load.
+- **Why `max_map_keys = 65536`.** By default a bpftrace map holds 4,096 entries, so names past
+  that would not be counted. I checked that the setting works on bpftrace 0.25.
+- **What I tried first.** Printing the counts myself with a `for` loop over the map in an `END`
+  block. The kernel refused to load it (error -13), so I used bpftrace's own printout at exit.
+
+### Where the counts go
+
+- printed as a table when the recording ends
+- saved in `counts.log` (one line per group, with the start and end time and the rule), shown again
+  with the new `\counts` command
+- the RECORD line goes into `history.txt` like any recording, so `\history` lists it
+
+### Is this losing history? (good for the discussion section)
+
+No, it's a choice per recording. `RECORD processes` keeps every event, so you can later ask who
+ran curl and when. `RECORD COUNT(*)` keeps only "curl ran 7 times between 10:00 and 10:15". That
+is still history (saved with its time window), just less detailed, and in exchange it is nearly
+free and exact even in a burst. You can run both at once. A sensible use is a cheap count left on
+all day, and a full `RECORD processes WHERE name = 'curl'` turned on when a count looks odd.
+**SysQL lets the user choose how much history to keep, and pay only for that much.**
+
+### Analyzer
+
+A count recording writes nothing to `events.log`, so `main.rs` leaves it out of the analyzer's list
+of recordings. That's sound because the analyzer only reasons about which recordings could have
+written rows to the log. When a SELECT is skipped and a count recording exists, SysQL adds the hint
+"RECORD COUNT(*) keeps only counts, see them with \counts".
+
+### Edge cases
+
+- Names with spaces, commas or `: ` (`my app`, `a, b`, `a: b`). The line is split at the last
+  `: `, and a two-column key is split next to the uid, since a uid never contains `, `.
+- Nothing matched. A plain `COUNT(*)` shows 0 (bpftrace prints nothing for an empty map, so SysQL
+  fills in the 0). A grouped count shows an empty table. Both match what SELECT does.
+- `GROUP BY pid` and `GROUP BY time` are rejected ("RECORD COUNT(*) can group by name or user").
+  Grouping by pid would give one group per program run, which is just rows again.
+- `GROUP BY name, name` is rejected. `RECORD processes GROUP BY name` (no COUNT) points the user at
+  the COUNT form.
+
+### Tests (61 before, 67 now)
+
+- **Parser (2):** the new form in each shape and case, every rule rejected, the error messages.
+- **Compiler (1):** the exact bpftrace text for all four GROUP BY shapes, with and without WHERE.
+- **Recorder (2 new, 1 extended):** reading bpftrace's count lines for every shape and awkward
+  name, rejecting lines that aren't counts, the `counts.log` group text, and a count RECORD
+  surviving the trip through `history.txt`.
+- **Display (1):** a count rule written back reads exactly as typed, so history parses it again.
+
+Checks in the VM (real runs, not unit tests):
+- **Same answer both ways.** `RECORD processes FOR 12` and `RECORD COUNT(*) FROM processes GROUP BY
+  name FOR 12` ran at the same time over `workload.sh 2000 10`. The kernel count and
+  `SELECT name, COUNT(*) ... GROUP BY name` over the saved rows were identical
+  (true 1800, date 200, bash 1).
+- **Exact at 100,000** (the burst above).
+- WHERE with a count (3 `date` plus 1 `sudo date` gave 4), `GROUP BY user, name`, no match giving 0
+  or an empty table, `\counts`, `\history`, and the analyzer hint.
+
+### Files touched
+
+- modified `src/ast.rs` (`Record` gets `count` and `group_by`)
+- modified `src/parser.rs`, `src/compiler.rs`, `src/display.rs`, `src/main.rs`, `src/repl.rs`
+- modified `src/recorder.rs` (`count`, `parse_count`, `read_counts`)
+- modified `.gitignore` (`counts.log`)
+
+`RECORD processes` and SELECT are unchanged.
+
+### Limits
+
+- Only the totals are kept, by design (see above).
+- Counts can't be queried with SELECT. They're shown when the recording ends and with `\counts`.
+- Ctrl-C during a count recording stops SysQL too, so those counts are lost.
+
+### What to update in report.tex
+
+- Goals: the reach goal "in-kernel GROUP BY/COUNT" is achieved.
+- Grammar: the RECORD COUNT(*) rule. Semantics: a count recording keeps a tally per group in a
+  kernel map, and `history.txt` and `counts.log` hold its result.
+- Implementation: the compiled program above, `count()` vs `+= 1`, and the failed `END` loop.
+- Results: 100,003 events with 3 lines out, and the identical-tables check. The Step 4 benchmark adds
+  CPU numbers.
+- AI statement: Step 2 code and tests were written with Claude Code, then tested by Shray in the VM.

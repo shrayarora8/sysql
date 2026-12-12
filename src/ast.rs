@@ -34,6 +34,8 @@ pub struct Record {
     pub table: String,
     pub conds: Vec<Cond>,
     pub seconds: u64,
+    pub count: bool, // RECORD COUNT(*): only the counts leave the kernel
+    pub group_by: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
