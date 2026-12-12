@@ -346,3 +346,127 @@ Checks in the VM (real runs, not unit tests):
 - Results: 100,003 events with 3 lines out, and the identical-tables check. The Step 4 benchmark adds
   CPU numbers.
 - AI statement: Step 2 code and tests were written with Claude Code, then tested by Shray in the VM.
+
+---
+
+## Step 3: the connections table (network events)
+
+### What changed, in one example
+
+The proposal's Minimum goal asked for process **and network** events. SysQL now has a second
+table, `connections`, with one row each time a program starts an outgoing TCP connection. The
+proposal's own example now works:
+
+```
+sysql> RECORD connections WHERE remote_port = 5432 FOR 8
+✓ recorded 3 events in 8s
+sysql> SELECT name, remote_ip, remote_port FROM connections
+┌──────┬───────────┬─────────────┐
+│ name │ remote_ip │ remote_port │
+├──────┼───────────┼─────────────┤
+│ bash │ 127.0.0.1 │ 5432        │
+│ bash │ 127.0.0.1 │ 5432        │
+│ bash │ 127.0.0.1 │ 5432        │
+└──────┴───────────┴─────────────┘
+```
+
+That was a real run in the VM where I made 6 connections (3 to port 5432, 2 to 8080 over IPv6,
+1 to 443). The kernel filter let only the 3 port-5432 ones through.
+
+### The table
+
+| column | meaning |
+|---|---|
+| time, pid, name, user | same as processes |
+| remote_ip | the address it connected to, IPv4 (`127.0.0.1`) or IPv6 (`::1`) |
+| remote_port | the port it connected to |
+
+### What it compiles to
+
+```
+RECORD connections WHERE remote_port = 5432 FOR 60
+```
+becomes
+```
+tracepoint:sock:inet_sock_set_state /args.newstate == 2 && args.protocol == 6 && args.dport == 5432/
+  { printf("%s %d %d %d %s %s\n", strftime("%s", nsecs), pid, uid, args.dport,
+           args.family == 2 ? ntop(args.daddr) : ntop(args.daddr_v6), comm); }
+interval:s:60 { exit(); }
+```
+
+- `inet_sock_set_state` is a kernel tracepoint that fires whenever a TCP connection changes state.
+  State 2 (`SYN_SENT`) is the moment a program sends the first packet of a new connection, and
+  protocol 6 is TCP. It fires inside the program that is connecting, so `pid`, `uid` and `comm`
+  are that program's.
+- `ntop` turns the raw address bytes into text. `family == 2` is IPv4, otherwise IPv6.
+- The port comes from the tracepoint already in normal byte order, so `remote_port = 5432`
+  compares directly.
+- `comm` is printed last because a program name can contain spaces.
+
+### Rules
+
+- RECORD can filter on `name`, `pid`, `user`, `remote_port` with `=`. `remote_ip` is rejected in
+  RECORD ("RECORD can't filter on remote_ip, record and use WHERE remote_ip in a SELECT"), because
+  comparing addresses inside a bpftrace filter isn't simple.
+- `remote_port` compares as a number (`remote_port > 1000`). `remote_ip` is text (`=` and `!=`).
+- `RECORD COUNT(*) FROM connections` can group by `name`, `user` or `remote_port`.
+- Columns belong to their table: `SELECT remote_port FROM processes` is an error that lists the
+  right columns. `SELECT *` expands to the table's own columns.
+- Everything from Steps 1 and 2 works on connections (DURING, COUNT, GROUP BY, ORDER BY, LIMIT,
+  counting in the kernel).
+
+### Where the data goes
+
+Rows go in their own file, `connections.log`, so `events.log` and everything that reads it
+(including the analyzer) is untouched.
+
+### Analyzer
+
+Lekhit's analyzer models the `processes` table (its probe and its printf), so I kept it for
+processes only.
+- Connection recordings are left out of its list, since they write nothing to `events.log`.
+- A SELECT on connections is answered instantly ("nothing has been recorded for connections") if
+  no connections recording exists, no history line is unreadable, and `connections.log` is empty.
+  Otherwise it runs. That's always safe because it never skips when rows could exist.
+- Future work: extend the box model to the new columns (pin `remote_port` from the filter), so
+  `RECORD connections WHERE remote_port = 5432` lets `... WHERE remote_port = 22` skip.
+
+### Tests (67 before, 72 now)
+
+- **Parser (1):** `SELECT *` per table, the new columns in every clause, columns rejected on the
+  wrong table, the remote_ip rules, and the error messages.
+- **Compiler (1):** the exact bpftrace text with no filter, with port and name filters, and the
+  kernel count by port.
+- **Recorder (2):** reading a connection line (IPv4, IPv6, names with spaces, bad lines), and
+  kernel count keys that hold a port next to a name and a user.
+- **Interpreter (1):** GROUP BY port, ports compared as numbers, ORDER BY port, COUNT on an address.
+
+Checks in the VM: 3 recordings at once (each in its own folder, so they don't double-log) over 6
+known connections.
+- `RECORD connections` got all 6 with the right names, addresses and ports.
+- `WHERE remote_port = 5432` kept exactly 3.
+- `RECORD COUNT(*) FROM connections GROUP BY remote_port` gave 5432 3, 8080 2, 443 1, which is the
+  same as `SELECT remote_port, COUNT(*) ... GROUP BY remote_port` over the saved rows.
+- A folder with nothing recorded answered instantly.
+
+### Files touched
+
+- modified `src/ast.rs` (`Row` gets `remote_ip` and `remote_port`)
+- modified `src/parser.rs` (columns per table, the new rules)
+- modified `src/compiler.rs` (the TCP probe)
+- modified `src/recorder.rs` (`connections.log`, `parse_connection`, count keys with ports)
+- modified `src/interpreter.rs`, `src/main.rs`, `src/repl.rs` (`\d` lists both tables)
+- modified `.gitignore`
+
+### Limits
+
+- Only outgoing TCP connections. No incoming connections (`accept`) and no UDP.
+- No benchmark against osquery for connections. The processes benchmark is the comparison.
+- The analyzer doesn't reason about connections beyond "nothing was recorded".
+
+### What to update in report.tex
+
+- Goals: the Minimum goal's network events are achieved.
+- Grammar: Table = processes | connections, and the two new columns.
+- Implementation: the tracepoint and why state 2.
+- AI statement: Step 3 code and tests were written with Claude Code, then tested by Shray in the VM.

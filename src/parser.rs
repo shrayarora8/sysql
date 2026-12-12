@@ -115,12 +115,8 @@ impl Parser {
     fn parse_columns(&mut self) -> Option<Vec<String>> {
         if self.peek() == Some(Token::Star) {
             self.next();
-            Some(vec![
-                "time".to_string(),
-                "pid".to_string(),
-                "name".to_string(),
-                "user".to_string(),
-            ])
+            // filled in once the table is known
+            Some(vec!["*".to_string()])
         } else {
             self.parse_list()
         }
@@ -156,9 +152,12 @@ impl Parser {
 
     fn parse_select(&mut self) -> Option<Select> {
         self.expect(Token::Word("SELECT".to_string()))?;
-        let columns = self.parse_columns()?;
+        let mut columns = self.parse_columns()?;
         self.expect(Token::Word("FROM".to_string()))?;
         let table = self.word()?;
+        if columns == ["*"] {
+            columns = columns_of(&table).iter().map(|c| c.to_string()).collect();
+        }
         let mut during = None;
         if self.eat("DURING") {
             self.expect(Token::Word("LAST".to_string()))?;
@@ -295,7 +294,22 @@ fn tokenize(text: &str) -> Option<Vec<Token>> {
     Some(tokens)
 }
 
-const COLUMNS: [&str; 4] = ["time", "pid", "name", "user"];
+const PROCESS_COLUMNS: &[&str] = &["time", "pid", "name", "user"];
+const CONNECTION_COLUMNS: &[&str] = &["time", "pid", "name", "user", "remote_ip", "remote_port"];
+// every column of every table, for messages about a statement that didn't parse
+const COLUMNS: &[&str] = CONNECTION_COLUMNS;
+
+pub fn columns_of(table: &str) -> &'static [&'static str] {
+    if table == "connections" {
+        CONNECTION_COLUMNS
+    } else {
+        PROCESS_COLUMNS
+    }
+}
+
+fn is_number_column(column: &str) -> bool {
+    matches!(column, "time" | "pid" | "remote_port")
+}
 const KEYWORDS: &[&str] = &[
     "RECORD", "SELECT", "FROM", "WHERE", "AND", "FOR", "DURING", "LAST", "SECOND", "SECONDS",
     "MINUTE", "MINUTES", "HOUR", "HOURS", "DAY", "DAYS", "GROUP", "BY", "ORDER", "ASC", "DESC",
@@ -336,30 +350,38 @@ pub fn parse(text: &str) -> Option<Stmt> {
     Some(stmt)
 }
 
-fn unknown_column(column: &str) -> String {
+fn unknown_column(column: &str, table: &str) -> String {
     format!(
-        "unknown column '{}', the columns are time, pid, name, user",
-        column
+        "unknown column '{}', the columns of {} are {}",
+        column,
+        table,
+        columns_of(table).join(", ")
     )
 }
 
 fn check_table(table: &str) -> Result<(), String> {
-    if table != "processes" {
+    if table != "processes" && table != "connections" {
         return Err(format!(
-            "unknown table '{}', the only table is processes",
+            "unknown table '{}', the tables are processes and connections",
             table
         ));
     }
     Ok(())
 }
 
-fn check_cond(c: &Cond) -> Result<(), String> {
-    if !COLUMNS.contains(&c.column.as_str()) {
-        return Err(unknown_column(&c.column));
+fn check_column(column: &str, table: &str) -> Result<(), String> {
+    if columns_of(table).contains(&column) {
+        Ok(())
+    } else {
+        Err(unknown_column(column, table))
     }
+}
+
+fn check_cond(c: &Cond, table: &str) -> Result<(), String> {
+    check_column(&c.column, table)?;
     if matches!(c.op, Op::Lt | Op::Gt | Op::Le | Op::Ge) {
         let op = op_text(c.op);
-        if c.column == "name" || c.column == "user" {
+        if !is_number_column(&c.column) {
             return Err(format!("{} is text, so it only works with = and !=", c.column));
         }
         if c.value.parse::<u64>().is_err() {
@@ -378,7 +400,10 @@ fn check(stmt: &Stmt) -> Result<(), String> {
         Stmt::Record(r) => {
             check_table(&r.table)?;
             for c in &r.conds {
-                check_cond(c)?;
+                check_cond(c, &r.table)?;
+                if c.column == "remote_ip" {
+                    return Err("RECORD can't filter on remote_ip, record and use WHERE remote_ip in a SELECT".to_string());
+                }
                 if c.column == "time" {
                     return Err("time can't be filtered while recording, use DURING or WHERE time in a SELECT".to_string());
                 }
@@ -391,10 +416,16 @@ fn check(stmt: &Stmt) -> Result<(), String> {
                 }
             }
             for (i, column) in r.group_by.iter().enumerate() {
-                if column != "name" && column != "user" {
+                let port = r.table == "connections" && column == "remote_port";
+                if column != "name" && column != "user" && !port {
+                    let allowed = if r.table == "connections" {
+                        "name, user or remote_port"
+                    } else {
+                        "name or user"
+                    };
                     return Err(format!(
-                        "RECORD COUNT(*) can group by name or user, not {}",
-                        column
+                        "RECORD COUNT(*) can group by {}, not {}",
+                        allowed, column
                     ));
                 }
                 if r.group_by[..i].contains(column) {
@@ -406,11 +437,11 @@ fn check(stmt: &Stmt) -> Result<(), String> {
         Stmt::Select(s) => {
             check_table(&s.table)?;
             for c in &s.conds {
-                check_cond(c)?;
+                check_cond(c, &s.table)?;
             }
             for column in s.columns.iter().chain(&s.group_by) {
-                if column != "count" && !COLUMNS.contains(&column.as_str()) {
-                    return Err(unknown_column(column));
+                if column != "count" {
+                    check_column(column, &s.table)?;
                 }
             }
             if s.group_by.iter().any(|c| c == "count") {
@@ -441,8 +472,8 @@ fn check(stmt: &Stmt) -> Result<(), String> {
                 if !grouped && column == "count" {
                     return Err("ORDER BY COUNT(*) needs COUNT(*) or GROUP BY in the SELECT".to_string());
                 }
-                if column != "count" && !COLUMNS.contains(&column.as_str()) {
-                    return Err(unknown_column(column));
+                if column != "count" {
+                    check_column(column, &s.table)?;
                 }
             }
             Ok(())
@@ -474,15 +505,19 @@ pub fn diagnose(text: &str) -> String {
         if matches!(word(i), Some("RECORD") | Some("FROM"))
             && let Some(table) = word(i + 1)
             && table != "processes"
+            && table != "connections"
             && !KEYWORDS.contains(&table)
         {
-            return format!("unknown table '{}', the only table is processes", table);
+            return format!(
+                "unknown table '{}', the tables are processes and connections",
+                table
+            );
         }
         if matches!(tokens.get(i + 1), Some(Token::Equals) | Some(Token::Op(_)))
             && let Some(column) = word(i)
             && !COLUMNS.contains(&column)
         {
-            return unknown_column(column);
+            return format!("unknown column '{}'", column);
         }
         if matches!(word(i), Some("GROUP") | Some("ORDER")) && word(i + 1) != Some("BY") {
             return format!("write {} BY", word(i).unwrap());
@@ -502,7 +537,7 @@ pub fn diagnose(text: &str) -> String {
                 && column != "COUNT"
                 && !COLUMNS.contains(&column)
             {
-                return unknown_column(column);
+                return format!("unknown column '{}'", column);
             }
             i += 1;
         }
@@ -516,7 +551,7 @@ pub fn diagnose(text: &str) -> String {
     if word(0) == Some("RECORD") && !tokens.contains(&Token::Word("FOR".to_string())) {
         return "RECORD needs FOR <seconds> at the end, so it knows when to stop".to_string();
     }
-    "that doesn't match the grammar, the shapes are:\n  RECORD processes [WHERE column = value [AND ...]] FOR seconds\n  RECORD COUNT(*) FROM processes [WHERE ...] [GROUP BY name, user] FOR seconds\n  SELECT columns FROM processes [DURING LAST n MINUTES] [WHERE ...] [GROUP BY ...] [ORDER BY column [DESC]] [LIMIT n]".to_string()
+    "that doesn't match the grammar, the shapes are:\n  RECORD table [WHERE column = value [AND ...]] FOR seconds\n  RECORD COUNT(*) FROM table [WHERE ...] [GROUP BY ...] FOR seconds\n  SELECT columns FROM table [DURING LAST n MINUTES] [WHERE ...] [GROUP BY ...] [ORDER BY column [DESC]] [LIMIT n]".to_string()
 }
 
 #[cfg(test)]
@@ -898,5 +933,35 @@ mod clause_tests {
         says("RECORD COUNT(*) FROM processes GROUP BY name, name FOR 5", "twice");
         says("RECORD processes GROUP BY name FOR 5", "write RECORD COUNT(*) FROM processes");
         says("RECORD COUNT(*) FROM processes GROUP BY name", "FOR <seconds>");
+    }
+
+    // connections has two more columns, and its own rules
+    #[test]
+    fn test_connections() {
+        let s = select("SELECT * FROM connections");
+        assert_eq!(s.columns, vec!["time", "pid", "name", "user", "remote_ip", "remote_port"]);
+        assert_eq!(select("SELECT * FROM processes").columns.len(), 4);
+        assert!(parse("SELECT remote_ip FROM connections WHERE remote_port > 1000 AND remote_ip = '::1'").is_some());
+        assert!(parse("SELECT remote_port, COUNT(*) FROM connections GROUP BY remote_port ORDER BY count DESC").is_some());
+        assert!(parse("RECORD connections WHERE remote_port = 5432 FOR 60").is_some());
+        assert!(parse("RECORD COUNT(*) FROM connections GROUP BY remote_port, name FOR 60").is_some());
+        // columns belong to their table
+        assert!(parse("SELECT remote_port FROM processes").is_none());
+        assert!(parse("SELECT * FROM processes WHERE remote_ip = '1.2.3.4'").is_none());
+        assert!(parse("RECORD COUNT(*) FROM processes GROUP BY remote_port FOR 5").is_none());
+        // remote_ip is text, and can't be filtered in the kernel
+        assert!(parse("SELECT * FROM connections WHERE remote_ip > '1.2.3.4'").is_none());
+        assert!(parse("RECORD connections WHERE remote_ip = '1.2.3.4' FOR 5").is_none());
+        assert!(parse("RECORD connections WHERE remote_port > 5 FOR 5").is_none());
+        assert!(parse("RECORD COUNT(*) FROM connections GROUP BY remote_ip FOR 5").is_none());
+
+        let says = |text: &str, part: &str| {
+            let why = diagnose(text);
+            assert!(why.contains(part), "{} gave: {}", text, why);
+        };
+        says("SELECT remote_port FROM processes", "the columns of processes are time, pid, name, user");
+        says("RECORD connections WHERE remote_ip = '1.2.3.4' FOR 5", "can't filter on remote_ip");
+        says("RECORD COUNT(*) FROM connections GROUP BY remote_ip FOR 5", "name, user or remote_port");
+        says("SELECT * FROM sockets", "the tables are processes and connections");
     }
 }

@@ -1,9 +1,12 @@
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Row {
     pub time: u64,
     pub pid: u32,
     pub name: String,
     pub user: String,
+    // connections only, empty for processes
+    pub remote_ip: String,
+    pub remote_port: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]

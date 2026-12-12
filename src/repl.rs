@@ -6,9 +6,9 @@ use rustyline::error::ReadlineError;
 
 const HELP: &str = "\
 Statements
-  RECORD processes [WHERE column = value [AND ...]] FOR seconds
-  RECORD COUNT(*) FROM processes [WHERE ...] [GROUP BY name, user] FOR seconds
-  SELECT columns FROM processes
+  RECORD table [WHERE column = value [AND ...]] FOR seconds
+  RECORD COUNT(*) FROM table [WHERE ...] [GROUP BY name, user, remote_port] FOR seconds
+  SELECT columns FROM table
       [DURING LAST n SECONDS|MINUTES|HOURS|DAYS]
       [WHERE column op value [AND ...]]
       [GROUP BY column, ...]
@@ -16,10 +16,11 @@ Statements
       [LIMIT n]
 
   columns is *, or a list that may include COUNT(*)
-  op is = or !=, and also < > <= >= for time and pid
+  table is processes (programs starting) or connections (outgoing TCP)
+  op is = or !=, and also < > <= >= for time, pid and remote_port
 
 Commands
-  \\d          show the columns you can use
+  \\d          show the tables and columns you can use
   \\history    show past recordings
   \\counts     show past RECORD COUNT(*) results
   \\help       show this help
@@ -30,21 +31,24 @@ Examples
   SELECT time, pid, user FROM processes WHERE name = 'curl'
   SELECT * FROM processes DURING LAST 10 MINUTES WHERE pid > 1000
   SELECT name, COUNT(*) FROM processes GROUP BY name ORDER BY count DESC LIMIT 5
-  RECORD COUNT(*) FROM processes GROUP BY name FOR 60";
+  RECORD COUNT(*) FROM processes GROUP BY name FOR 60
+  RECORD connections WHERE remote_port = 5432 FOR 60";
 
 fn show_columns() {
     let columns = [
-        ("time", "when the program started (UTC)"),
-        ("pid", "process id"),
-        ("name", "program name, first 15 characters"),
-        ("user", "who ran it"),
+        ("both", "time", "when it happened (UTC)"),
+        ("both", "pid", "process id"),
+        ("both", "name", "program name, first 15 characters"),
+        ("both", "user", "who ran it"),
+        ("connections", "remote_ip", "the address it connected to"),
+        ("connections", "remote_port", "the port it connected to"),
     ];
     let mut rows = Vec::new();
-    for (column, meaning) in columns {
-        rows.push(vec![column.to_string(), meaning.to_string()]);
+    for (table, column, meaning) in columns {
+        rows.push(vec![table.to_string(), column.to_string(), meaning.to_string()]);
     }
     print_table(&Table {
-        columns: vec!["column".to_string(), "meaning".to_string()],
+        columns: vec!["table".to_string(), "column".to_string(), "meaning".to_string()],
         rows,
     });
 }
