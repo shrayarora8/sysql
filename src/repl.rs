@@ -7,6 +7,7 @@ use rustyline::error::ReadlineError;
 const HELP: &str = "\
 Statements
   RECORD processes [WHERE column = value [AND ...]] FOR seconds
+  RECORD COUNT(*) FROM processes [WHERE ...] [GROUP BY name, user] FOR seconds
   SELECT columns FROM processes
       [DURING LAST n SECONDS|MINUTES|HOURS|DAYS]
       [WHERE column op value [AND ...]]
@@ -20,6 +21,7 @@ Statements
 Commands
   \\d          show the columns you can use
   \\history    show past recordings
+  \\counts     show past RECORD COUNT(*) results
   \\help       show this help
   \\q          quit
 
@@ -27,7 +29,8 @@ Examples
   RECORD processes WHERE name = 'curl' FOR 30
   SELECT time, pid, user FROM processes WHERE name = 'curl'
   SELECT * FROM processes DURING LAST 10 MINUTES WHERE pid > 1000
-  SELECT name, COUNT(*) FROM processes GROUP BY name ORDER BY count DESC LIMIT 5";
+  SELECT name, COUNT(*) FROM processes GROUP BY name ORDER BY count DESC LIMIT 5
+  RECORD COUNT(*) FROM processes GROUP BY name FOR 60";
 
 fn show_columns() {
     let columns = [
@@ -72,6 +75,28 @@ fn show_history() {
     });
 }
 
+fn show_counts() {
+    let counts = recorder::read_counts();
+    if counts.is_empty() {
+        info("no counts yet, try: RECORD COUNT(*) FROM processes GROUP BY name FOR 30");
+        return;
+    }
+    let mut rows = Vec::new();
+    for c in counts {
+        rows.push(vec![clock(c.start), clock(c.end), c.rule, c.group, c.count]);
+    }
+    print_table(&Table {
+        columns: vec![
+            "started".to_string(),
+            "ended".to_string(),
+            "rule".to_string(),
+            "group".to_string(),
+            "count".to_string(),
+        ],
+        rows,
+    });
+}
+
 // the interactive shell: read a line, run it, repeat
 pub fn start() {
     println!(
@@ -101,6 +126,7 @@ pub fn start() {
                     "\\help" | "\\h" | "\\?" | "help" => println!("{}", HELP),
                     "\\d" => show_columns(),
                     "\\history" => show_history(),
+                    "\\counts" => show_counts(),
                     _ if line.starts_with('\\') => error("unknown command, try \\help"),
                     _ => crate::execute(line),
                 }

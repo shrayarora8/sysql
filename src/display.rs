@@ -132,7 +132,11 @@ pub fn print_table(table: &Table) {
 
 // a Record written back as SysQL text
 pub fn rule_text(rule: &Record) -> String {
-    let mut text = format!("RECORD {}", rule.table);
+    let mut text = if rule.count {
+        format!("RECORD COUNT(*) FROM {}", rule.table)
+    } else {
+        format!("RECORD {}", rule.table)
+    };
     if !rule.conds.is_empty() {
         let mut conds = Vec::new();
         for c in &rule.conds {
@@ -143,6 +147,9 @@ pub fn rule_text(rule: &Record) -> String {
             }
         }
         text.push_str(&format!(" WHERE {}", conds.join(" AND ")));
+    }
+    if !rule.group_by.is_empty() {
+        text.push_str(&format!(" GROUP BY {}", rule.group_by.join(", ")));
     }
     format!("{} FOR {}", text, rule.seconds)
 }
@@ -175,10 +182,29 @@ mod tests {
                 },
             ],
             seconds: 30,
+            count: false,
+            group_by: vec![],
         };
         assert_eq!(
             rule_text(&rule),
             "RECORD processes WHERE name = 'curl' AND pid = 42 FOR 30"
+        );
+    }
+
+    // a count rule written back reads the same as what was typed, so history.txt parses it again
+    #[test]
+    fn test_count_rule_text() {
+        let text = "RECORD COUNT(*) FROM processes WHERE user = 'root' GROUP BY name, user FOR 15";
+        let Some(Stmt::Record(rule)) = crate::parser::parse(text) else {
+            panic!("did not parse");
+        };
+        assert_eq!(rule_text(&rule), text);
+        assert_eq!(
+            rule_text(&match crate::parser::parse("RECORD COUNT(*) FROM processes FOR 5") {
+                Some(Stmt::Record(r)) => r,
+                _ => unreachable!(),
+            }),
+            "RECORD COUNT(*) FROM processes FOR 5"
         );
     }
 }

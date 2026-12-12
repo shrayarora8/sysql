@@ -648,6 +648,8 @@ mod tests {
                 value: "5".to_string(),
             }],
             seconds: 5,
+            count: false,
+            group_by: vec![],
         };
         assert_eq!(shape(&compile(&rule)), Shape::anything());
     }

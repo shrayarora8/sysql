@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const LOG_FILE: &str = "events.log";
 pub const HISTORY_FILE: &str = "history.txt";
+pub const COUNTS_FILE: &str = "counts.log";
 
 fn now() -> u64 {
     SystemTime::now()
@@ -93,6 +94,134 @@ pub fn record(text: &str, script: &str) {
         if count == 1 { "" } else { "s" },
         end - start
     ));
+}
+
+// RECORD COUNT(*): bpftrace keeps the tally in the kernel and prints it once, when it exits
+pub fn count(text: &str, script: &str, rule: &Record) {
+    let text = text.replace(['\n', '\r'], " ");
+    let text = text.as_str();
+    display::info(&format!("counting in the kernel: {}", text));
+    let start = now();
+    let output = Command::new("sudo")
+        .arg("bpftrace")
+        .arg("-e")
+        .arg(script)
+        .stderr(Stdio::inherit())
+        .output()
+        .expect("could not start bpftrace");
+    let end = now();
+    if !output.status.success() {
+        display::error("bpftrace failed, nothing was counted");
+        return;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let names = user_names();
+    let mut lines = 0;
+    let mut groups: Vec<(Vec<String>, u64)> = Vec::new();
+    for line in stdout.lines() {
+        if let Some((mut key, n)) = parse_count(line, &rule.group_by) {
+            for (column, value) in rule.group_by.iter().zip(key.iter_mut()) {
+                if column == "user" {
+                    *value = user_name(&names, value);
+                }
+            }
+            groups.push((key, n));
+            lines += 1;
+        }
+    }
+    // a total of nothing is never printed by bpftrace, but it is 0
+    if rule.group_by.is_empty() && groups.is_empty() {
+        groups.push((Vec::new(), 0));
+    }
+    groups.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+
+    let mut columns = rule.group_by.clone();
+    columns.push("count".to_string());
+    let mut rows = Vec::new();
+    let mut saved = String::new();
+    let mut total = 0;
+    for (key, n) in &groups {
+        let mut row = key.clone();
+        row.push(n.to_string());
+        rows.push(row);
+        total += n;
+        saved.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", start, end, text, group_text(&rule.group_by, key), n));
+    }
+    display::print_table(&Table { columns, rows });
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(COUNTS_FILE)
+        .expect("could not open counts.log");
+    file.write_all(saved.as_bytes()).expect("could not write counts.log");
+    append_history(&format!("{} {} {}", start, end, text));
+    display::ok(&format!(
+        "counted {} event{} in {}s, {} line{} left the kernel",
+        total,
+        if total == 1 { "" } else { "s" },
+        end - start,
+        lines,
+        if lines == 1 { "" } else { "s" }
+    ));
+}
+
+fn group_text(group_by: &[String], key: &[String]) -> String {
+    if group_by.is_empty() {
+        return "all".to_string();
+    }
+    let mut parts = Vec::new();
+    for (column, value) in group_by.iter().zip(key) {
+        parts.push(format!("{} = {}", column, value));
+    }
+    parts.join(", ")
+}
+
+// "@counts[curl, 1000]: 7" -> (["curl", "1000"], 7), and "@count: 7" -> ([], 7)
+fn parse_count(line: &str, group_by: &[String]) -> Option<(Vec<String>, u64)> {
+    let (left, n) = line.rsplit_once(": ")?;
+    let n = n.trim().parse().ok()?;
+    if group_by.is_empty() {
+        return if left == "@count" { Some((Vec::new(), n)) } else { None };
+    }
+    let key = left.strip_prefix("@counts[")?.strip_suffix(']')?;
+    if group_by.len() == 1 {
+        return Some((vec![key.to_string()], n));
+    }
+    // a name can hold ", " but a uid can't, so split next to the uid
+    let (a, b) = if group_by[0] == "name" {
+        key.rsplit_once(", ")?
+    } else {
+        key.split_once(", ")?
+    };
+    Some((vec![a.to_string(), b.to_string()], n))
+}
+
+pub struct CountLine {
+    pub start: u64,
+    pub end: u64,
+    pub rule: String,
+    pub group: String,
+    pub count: String,
+}
+
+pub fn read_counts() -> Vec<CountLine> {
+    let text = std::fs::read_to_string(COUNTS_FILE).unwrap_or_default();
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() == 5
+            && let (Ok(start), Ok(end)) = (parts[0].parse(), parts[1].parse())
+        {
+            out.push(CountLine {
+                start,
+                end,
+                rule: parts[2].to_string(),
+                group: parts[3].to_string(),
+                count: parts[4].to_string(),
+            });
+        }
+    }
+    out
 }
 
 fn parse_event(line: &str) -> Option<Row> {
@@ -245,6 +374,9 @@ mod tests {
             None
         );
         assert_eq!(parse_history_line("garbage"), None);
+        let count = parse_history_line("100 115 RECORD COUNT(*) FROM processes GROUP BY name FOR 15").unwrap();
+        assert!(count.rule.count);
+        assert_eq!(count.rule.group_by, vec!["name"]);
         assert_eq!(
             parse_history_line("100 - RECORD processes FOR 30").unwrap().end,
             None
@@ -265,5 +397,39 @@ mod tests {
         let ends: Vec<(u64, Option<u64>)> = h.runs.iter().map(|r| (r.start, r.end)).collect();
         assert_eq!(ends, vec![(100, Some(130)), (200, None), (300, Some(301))]);
         assert_eq!(h.unreadable, vec!["not a history line".to_string()]);
+    }
+
+    fn by(columns: &[&str]) -> Vec<String> {
+        columns.iter().map(|c| c.to_string()).collect()
+    }
+
+    // the lines bpftrace prints for each GROUP BY shape, including awkward names
+    #[test]
+    fn test_parse_count() {
+        let key = |k: &[&str]| k.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_count("@count: 22", &[]), Some((vec![], 22)));
+        assert_eq!(parse_count("@counts[curl]: 7", &by(&["name"])), Some((key(&["curl"]), 7)));
+        assert_eq!(parse_count("@counts[my app]: 1", &by(&["name"])), Some((key(&["my app"]), 1)));
+        assert_eq!(parse_count("@counts[a: b]: 3", &by(&["name"])), Some((key(&["a: b"]), 3)));
+        assert_eq!(parse_count("@counts[1000]: 4", &by(&["user"])), Some((key(&["1000"]), 4)));
+        assert_eq!(
+            parse_count("@counts[a, b, 1000]: 2", &by(&["name", "user"])),
+            Some((key(&["a, b", "1000"]), 2))
+        );
+        assert_eq!(
+            parse_count("@counts[0, a, b]: 2", &by(&["user", "name"])),
+            Some((key(&["0", "a, b"]), 2))
+        );
+        assert_eq!(parse_count("Attached 2 probes", &by(&["name"])), None);
+        assert_eq!(parse_count("", &[]), None);
+        assert_eq!(parse_count("@counts[curl]: 7", &[]), None);
+        assert_eq!(parse_count("@counts[curl]: x", &by(&["name"])), None);
+    }
+
+    #[test]
+    fn test_group_text() {
+        assert_eq!(group_text(&[], &[]), "all");
+        assert_eq!(group_text(&by(&["name"]), &by(&["ls"])), "name = ls");
+        assert_eq!(group_text(&by(&["name", "user"]), &by(&["ls", "root"])), "name = ls, user = root");
     }
 }

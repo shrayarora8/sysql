@@ -128,10 +128,20 @@ impl Parser {
 
     fn parse_record(&mut self) -> Option<Record> {
         self.expect(Token::Word("RECORD".to_string()))?;
+        let count = self.peek() == Some(Token::Word("COUNT".to_string()));
+        if count {
+            self.parse_item()?;
+            self.expect(Token::Word("FROM".to_string()))?;
+        }
         let table = self.word()?;
         let mut conds = Vec::new();
         if self.eat("WHERE") {
             conds = self.parse_conds()?;
+        }
+        let mut group_by = Vec::new();
+        if count && self.eat("GROUP") {
+            self.expect(Token::Word("BY".to_string()))?;
+            group_by = self.parse_list()?;
         }
         self.expect(Token::Word("FOR".to_string()))?;
         let seconds = self.num()?;
@@ -139,6 +149,8 @@ impl Parser {
             table,
             conds,
             seconds,
+            count,
+            group_by,
         })
     }
 
@@ -378,6 +390,17 @@ fn check(stmt: &Stmt) -> Result<(), String> {
                     ));
                 }
             }
+            for (i, column) in r.group_by.iter().enumerate() {
+                if column != "name" && column != "user" {
+                    return Err(format!(
+                        "RECORD COUNT(*) can group by name or user, not {}",
+                        column
+                    ));
+                }
+                if r.group_by[..i].contains(column) {
+                    return Err(format!("{} is in GROUP BY twice", column));
+                }
+            }
             Ok(())
         }
         Stmt::Select(s) => {
@@ -484,10 +507,16 @@ pub fn diagnose(text: &str) -> String {
             i += 1;
         }
     }
+    if word(0) == Some("RECORD")
+        && word(1) != Some("COUNT")
+        && tokens.contains(&Token::Word("GROUP".to_string()))
+    {
+        return "to count in the kernel write RECORD COUNT(*) FROM processes ... GROUP BY name FOR seconds".to_string();
+    }
     if word(0) == Some("RECORD") && !tokens.contains(&Token::Word("FOR".to_string())) {
         return "RECORD needs FOR <seconds> at the end, so it knows when to stop".to_string();
     }
-    "that doesn't match the grammar, the two shapes are:\n  RECORD processes [WHERE column = value [AND ...]] FOR seconds\n  SELECT columns FROM processes [DURING LAST n MINUTES] [WHERE ...] [GROUP BY ...] [ORDER BY column [DESC]] [LIMIT n]".to_string()
+    "that doesn't match the grammar, the shapes are:\n  RECORD processes [WHERE column = value [AND ...]] FOR seconds\n  RECORD COUNT(*) FROM processes [WHERE ...] [GROUP BY name, user] FOR seconds\n  SELECT columns FROM processes [DURING LAST n MINUTES] [WHERE ...] [GROUP BY ...] [ORDER BY column [DESC]] [LIMIT n]".to_string()
 }
 
 #[cfg(test)]
@@ -572,7 +601,9 @@ fn test_record_select() {
         Some(Record {
             table: "processes".to_string(),
             conds: vec![],
-            seconds: 60
+            seconds: 60,
+            count: false,
+            group_by: vec![],
         })
     );
 
@@ -825,5 +856,47 @@ mod clause_tests {
         says("SELECT * FROM processes WHERE pid = 1; ls", "unclosed quote");
         says("SELECT * FROM processes LIMIT 5 ORDER BY pid", "doesn't match the grammar");
         says("SELECT * FROM bananas", "unknown table 'bananas'");
+    }
+
+    // RECORD COUNT(*) counts in the kernel, grouped by name and/or user
+    #[test]
+    fn test_record_count() {
+        let rec = |text: &str| match parse(text) {
+            Some(Stmt::Record(r)) => r,
+            other => panic!("not a RECORD: {} gave {:?}", text, other),
+        };
+        let r = rec("RECORD COUNT(*) FROM processes GROUP BY name FOR 15");
+        assert!(r.count);
+        assert_eq!(r.group_by, vec!["name"]);
+        assert_eq!(r.seconds, 15);
+        let r = rec("record count(*) from processes where user = 'root' group by user, name for 5");
+        assert_eq!((r.conds.len(), r.group_by.clone()), (1, vec!["user".to_string(), "name".to_string()]));
+        let r = rec("RECORD COUNT(*) FROM processes FOR 5");
+        assert!(r.count && r.group_by.is_empty());
+        assert!(!rec("RECORD processes FOR 5").count);
+
+        assert!(parse("RECORD COUNT(*) FROM processes GROUP BY pid FOR 5").is_none());
+        assert!(parse("RECORD COUNT(*) FROM processes GROUP BY time FOR 5").is_none());
+        assert!(parse("RECORD COUNT(*) FROM processes GROUP BY name, name FOR 5").is_none());
+        assert!(parse("RECORD COUNT(*) FROM processes WHERE time = 5 FOR 5").is_none());
+        assert!(parse("RECORD COUNT(*) FROM processes WHERE pid > 5 FOR 5").is_none());
+        assert!(parse("RECORD COUNT(*) FROM bananas FOR 5").is_none());
+        assert!(parse("RECORD COUNT(*) processes FOR 5").is_none());
+        assert!(parse("RECORD COUNT FROM processes FOR 5").is_none());
+        assert!(parse("RECORD COUNT(*) FROM processes GROUP BY name").is_none());
+        assert!(parse("RECORD processes GROUP BY name FOR 5").is_none());
+        assert!(parse("RECORD COUNT(*) FROM processes FOR 5 GROUP BY name").is_none());
+    }
+
+    #[test]
+    fn test_diagnose_record_count() {
+        let says = |text: &str, part: &str| {
+            let why = diagnose(text);
+            assert!(why.contains(part), "{} gave: {}", text, why);
+        };
+        says("RECORD COUNT(*) FROM processes GROUP BY pid FOR 5", "group by name or user, not pid");
+        says("RECORD COUNT(*) FROM processes GROUP BY name, name FOR 5", "twice");
+        says("RECORD processes GROUP BY name FOR 5", "write RECORD COUNT(*) FROM processes");
+        says("RECORD COUNT(*) FROM processes GROUP BY name", "FOR <seconds>");
     }
 }
