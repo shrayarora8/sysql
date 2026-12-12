@@ -10,3 +10,4 @@ report/*.fls
 report/*.fdb_latexmk
 report/*.synctex.gz
 counts.log
+connections.log

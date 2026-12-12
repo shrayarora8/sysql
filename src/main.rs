@@ -23,7 +23,7 @@ pub fn execute(text: &str) {
             if rule.count {
                 recorder::count(text, &script, &rule);
             } else {
-                recorder::record(text, &script);
+                recorder::record(text, &script, &rule.table);
             }
         }
         Some(Stmt::Select(query)) => {
@@ -32,6 +32,21 @@ pub fn execute(text: &str) {
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             let query = interpreter::resolve_during(&query, now);
+            if query.table == "connections" {
+                // the analyzer only knows processes, so it can only say "nothing recorded"
+                let history = recorder::read_history_full();
+                let recorded = !history.unreadable.is_empty()
+                    || history.runs.iter().any(|r| r.rule.table == "connections" && !r.rule.count)
+                    || std::fs::metadata(recorder::CONNECTIONS_FILE).is_ok_and(|m| m.len() > 0);
+                if recorded {
+                    let rows = recorder::read_log("connections");
+                    display::print_table(&interpreter::run(&query, &rows));
+                } else {
+                    display::info("answered without reading connections.log, nothing has been recorded for connections");
+                    display::print_table(&interpreter::run(&query, &[]));
+                }
+                return;
+            }
             let users = analyzer::Users::load();
             match analyzer::analyze(&collections(), &query, &users) {
                 analyzer::Verdict::Skip { reason } => {
@@ -43,7 +58,7 @@ pub fn execute(text: &str) {
                     display::print_table(&interpreter::run(&query, &[]));
                 }
                 analyzer::Verdict::Run { .. } => {
-                    let rows = recorder::read_log();
+                    let rows = recorder::read_log("processes");
                     display::print_table(&interpreter::run(&query, &rows));
                 }
             }
@@ -57,8 +72,8 @@ fn collections() -> Vec<analyzer::Collection> {
     let history = recorder::read_history_full();
     let mut out = Vec::new();
     for run in &history.runs {
-        // a count recording writes nothing to events.log
-        if run.rule.count {
+        // only these write to events.log
+        if run.rule.count || run.rule.table != "processes" {
             continue;
         }
         out.push(analyzer::Collection {

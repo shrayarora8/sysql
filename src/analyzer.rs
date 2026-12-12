@@ -1007,6 +1007,7 @@ mod tests {
                             pid: pid.parse().unwrap(),
                             name: comm,
                             user: users.name_of(uid.parse().unwrap()),
+                            ..Default::default()
                         });
                     }
                 }
@@ -1088,6 +1089,7 @@ mod tests {
                             pid: pid.parse().unwrap(),
                             name: comm,
                             user: users.name_of(uid.parse().unwrap()),
+                            ..Default::default()
                         });
                     }
                 }

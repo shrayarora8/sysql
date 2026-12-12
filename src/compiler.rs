@@ -2,12 +2,18 @@ use crate::ast::*;
 
 const PRINT: &str = r#"{ printf("%s %d %d %s\n", strftime("%s", nsecs), pid, uid, comm); }"#;
 
+// a program starting an outgoing TCP connection (state 2 is SYN_SENT, protocol 6 is TCP)
+const CONNECT_PROBE: &str = "tracepoint:sock:inet_sock_set_state";
+const CONNECT_FILTER: &str = "args.newstate == 2 && args.protocol == 6";
+const CONNECT_PRINT: &str = r#"{ printf("%s %d %d %d %s %s\n", strftime("%s", nsecs), pid, uid, args.dport, args.family == 2 ? ntop(args.daddr) : ntop(args.daddr_v6), comm); }"#;
+
 fn bpftrace_name(column: &str) -> &str {
     match column {
         "name" => "comm",
         "pid" => "pid",
         "user" => "uid",
         "time" => "nsecs",
+        "remote_port" => "args.dport",
         _ => unreachable!(),
     }
 }
@@ -49,7 +55,18 @@ fn where_filter_text(conds: &[Cond]) -> String {
 }
 
 pub fn compile(rule: &Record) -> String {
-    let conds = where_filter_text(&rule.conds);
+    let mut conds = where_filter_text(&rule.conds);
+    let mut probe = "tracepoint:sched:sched_process_exec";
+    let mut print = PRINT;
+    if rule.table == "connections" {
+        probe = CONNECT_PROBE;
+        print = CONNECT_PRINT;
+        conds = if conds.is_empty() {
+            CONNECT_FILTER.to_string()
+        } else {
+            format!("{} && {}", CONNECT_FILTER, conds)
+        };
+    }
     let filter = if conds.is_empty() {
         String::new()
     } else {
@@ -64,13 +81,13 @@ pub fn compile(rule: &Record) -> String {
             format!("@counts[{}] = count();", keys.join(", "))
         };
         return format!(
-            "config = {{ max_map_keys = 65536 }}\ntracepoint:sched:sched_process_exec{} {{ {} }}\ninterval:s:{} {{ exit(); }}\n",
-            filter, tally, rule.seconds
+            "config = {{ max_map_keys = 65536 }}\n{}{} {{ {} }}\ninterval:s:{} {{ exit(); }}\n",
+            probe, filter, tally, rule.seconds
         );
     }
     format!(
-        "tracepoint:sched:sched_process_exec{} {}\ninterval:s:{} {{ exit(); }}\n",
-        filter, PRINT, rule.seconds
+        "{}{} {}\ninterval:s:{} {{ exit(); }}\n",
+        probe, filter, print, rule.seconds
     )
 }
 
@@ -176,6 +193,37 @@ interval:s:10 { exit(); }
         assert_eq!(
             compile(&count_rule(vec![cond("name", "curl")], &["name", "user"])),
             format!("{} /comm == \"curl\"/ {{ @counts[comm, uid] = count(); }}\n{}", head, tail)
+        );
+    }
+
+    fn connections(conds: Vec<Cond>) -> Record {
+        Record {
+            table: "connections".to_string(),
+            conds,
+            seconds: 60,
+            count: false,
+            group_by: vec![],
+        }
+    }
+
+    // connections attach to the TCP state change, and WHERE is added to its filter
+    #[test]
+    fn test_compile_connections() {
+        let print = r#"{ printf("%s %d %d %d %s %s\n", strftime("%s", nsecs), pid, uid, args.dport, args.family == 2 ? ntop(args.daddr) : ntop(args.daddr_v6), comm); }"#;
+        assert_eq!(
+            compile(&connections(vec![])),
+            format!("tracepoint:sock:inet_sock_set_state /args.newstate == 2 && args.protocol == 6/ {}\ninterval:s:60 {{ exit(); }}\n", print)
+        );
+        assert_eq!(
+            compile(&connections(vec![cond("remote_port", "5432"), cond("name", "psql")])),
+            format!("tracepoint:sock:inet_sock_set_state /args.newstate == 2 && args.protocol == 6 && args.dport == 5432 && comm == \"psql\"/ {}\ninterval:s:60 {{ exit(); }}\n", print)
+        );
+        let mut count = connections(vec![]);
+        count.count = true;
+        count.group_by = vec!["remote_port".to_string()];
+        assert_eq!(
+            compile(&count),
+            "config = { max_map_keys = 65536 }\ntracepoint:sock:inet_sock_set_state /args.newstate == 2 && args.protocol == 6/ { @counts[args.dport] = count(); }\ninterval:s:60 { exit(); }\n"
         );
     }
 }

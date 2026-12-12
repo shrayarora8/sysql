@@ -10,6 +10,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const LOG_FILE: &str = "events.log";
 pub const HISTORY_FILE: &str = "history.txt";
 pub const COUNTS_FILE: &str = "counts.log";
+pub const CONNECTIONS_FILE: &str = "connections.log";
+
+pub fn log_file(table: &str) -> &'static str {
+    if table == "connections" { CONNECTIONS_FILE } else { LOG_FILE }
+}
 
 fn now() -> u64 {
     SystemTime::now()
@@ -33,7 +38,7 @@ fn append_history(line: &str) {
 // bpftrace exits a finished line "start end text" follows. If sysql is killed
 // in between, the unfinished line stays, and the analyzer treats that
 // recording as running until now.
-pub fn record(text: &str, script: &str) {
+pub fn record(text: &str, script: &str, table: &str) {
     // one recording is one history line
     let text = text.replace(['\n', '\r'], " ");
     let text = text.as_str();
@@ -51,25 +56,30 @@ pub fn record(text: &str, script: &str) {
     let mut log = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(LOG_FILE)
-        .expect("could not open events.log");
+        .open(log_file(table))
+        .expect("could not open the log file");
     let names = user_names();
     let mut count = 0;
     for line in BufReader::new(stdout).lines() {
         let line = line.expect("could not read from bpftrace");
-        if let Some(row) = parse_event(&line) {
+        if let Some(row) = parse_line(table, &line) {
             if count == 0 {
                 append_history(&format!("{} - {}", start, text));
             }
-            writeln!(log, "{}", line).expect("could not write events.log");
+            writeln!(log, "{}", line).expect("could not write the log file");
             count += 1;
             if live {
+                let target = if table == "connections" {
+                    format!("→ {}:{}", row.remote_ip, row.remote_port)
+                } else {
+                    format!("pid {:<8}", row.pid)
+                };
                 eprintln!(
-                    "  {} {}  {:<16} pid {:<8} {}",
+                    "  {} {}  {:<16} {} {}",
                     green("+"),
                     dim(&clock(row.time)),
                     row.name,
-                    row.pid,
+                    target,
                     user_name(&names, &row.user)
                 );
             }
@@ -183,17 +193,25 @@ fn parse_count(line: &str, group_by: &[String]) -> Option<(Vec<String>, u64)> {
     if group_by.is_empty() {
         return if left == "@count" { Some((Vec::new(), n)) } else { None };
     }
-    let key = left.strip_prefix("@counts[")?.strip_suffix(']')?;
-    if group_by.len() == 1 {
-        return Some((vec![key.to_string()], n));
+    let mut rest = left.strip_prefix("@counts[")?.strip_suffix(']')?;
+    // only a name can hold ", ", so take the numbers off both ends and the name is what is left
+    let at = group_by.iter().position(|c| c == "name").unwrap_or(group_by.len() - 1);
+    let mut front = Vec::new();
+    for _ in 0..at {
+        let (a, b) = rest.split_once(", ")?;
+        front.push(a.to_string());
+        rest = b;
     }
-    // a name can hold ", " but a uid can't, so split next to the uid
-    let (a, b) = if group_by[0] == "name" {
-        key.rsplit_once(", ")?
-    } else {
-        key.split_once(", ")?
-    };
-    Some((vec![a.to_string(), b.to_string()], n))
+    let mut back = Vec::new();
+    for _ in at + 1..group_by.len() {
+        let (a, b) = rest.rsplit_once(", ")?;
+        back.push(b.to_string());
+        rest = a;
+    }
+    back.reverse();
+    front.push(rest.to_string());
+    front.extend(back);
+    Some((front, n))
 }
 
 pub struct CountLine {
@@ -237,6 +255,7 @@ fn parse_event(line: &str) -> Option<Row> {
         pid,
         name: parts[3].to_string(),
         user: uid.to_string(),
+        ..Default::default()
     })
 }
 
@@ -275,12 +294,37 @@ fn parse_history_line(line: &str) -> Option<RecordRun> {
     }
 }
 
-pub fn read_log() -> Vec<Row> {
-    let text = std::fs::read_to_string(LOG_FILE).unwrap_or_default();
+// "1797035152 3764728 501 5432 127.0.0.1 bash": time, pid, uid, port, address, name
+fn parse_connection(line: &str) -> Option<Row> {
+    let parts: Vec<&str> = line.splitn(6, ' ').collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let uid: u32 = parts[2].parse().ok()?;
+    Some(Row {
+        time: parts[0].parse().ok()?,
+        pid: parts[1].parse().ok()?,
+        user: uid.to_string(),
+        remote_port: parts[3].parse().ok()?,
+        remote_ip: parts[4].to_string(),
+        name: parts[5].to_string(),
+    })
+}
+
+fn parse_line(table: &str, line: &str) -> Option<Row> {
+    if table == "connections" {
+        parse_connection(line)
+    } else {
+        parse_event(line)
+    }
+}
+
+pub fn read_log(table: &str) -> Vec<Row> {
+    let text = std::fs::read_to_string(log_file(table)).unwrap_or_default();
     let names = user_names();
     let mut rows = Vec::new();
     for line in text.lines() {
-        if let Some(mut row) = parse_event(line) {
+        if let Some(mut row) = parse_line(table, line) {
             row.user = user_name(&names, &row.user);
             rows.push(row);
         }
@@ -344,6 +388,7 @@ mod tests {
                 pid: 219653,
                 name: "curl".to_string(),
                 user: "501".to_string(),
+                ..Default::default()
             })
         );
         assert_eq!(parse_event("1795 219 501 my app").unwrap().name, "my app");
@@ -431,5 +476,42 @@ mod tests {
         assert_eq!(group_text(&[], &[]), "all");
         assert_eq!(group_text(&by(&["name"]), &by(&["ls"])), "name = ls");
         assert_eq!(group_text(&by(&["name", "user"]), &by(&["ls", "root"])), "name = ls, user = root");
+    }
+
+    #[test]
+    fn test_parse_connection() {
+        assert_eq!(
+            parse_connection("1797035152 3764728 501 5432 127.0.0.1 bash"),
+            Some(Row {
+                time: 1797035152,
+                pid: 3764728,
+                name: "bash".to_string(),
+                user: "501".to_string(),
+                remote_ip: "127.0.0.1".to_string(),
+                remote_port: 5432,
+            })
+        );
+        let v6 = parse_connection("1797035152 3764729 501 8080 ::1 my app").unwrap();
+        assert_eq!((v6.remote_ip.as_str(), v6.name.as_str()), ("::1", "my app"));
+        assert_eq!(parse_connection("1797035152 3764729 501 8080 ::1"), None);
+        assert_eq!(parse_connection("1797035152 1 501 port ::1 curl"), None);
+        // a process line is not a connection, and the other way round
+        assert_eq!(parse_line("connections", "1795390635 219653 501 curl"), None);
+        assert_eq!(parse_line("processes", "1797035152 1 501 5432 ::1 curl").unwrap().name, "5432 ::1 curl");
+    }
+
+    // counts with a port in the key, in any order next to a name
+    #[test]
+    fn test_parse_count_ports() {
+        let key = |k: &[&str]| k.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_count("@counts[5432]: 3", &by(&["remote_port"])), Some((key(&["5432"]), 3)));
+        assert_eq!(
+            parse_count("@counts[5432, a, b, 1000]: 2", &by(&["remote_port", "name", "user"])),
+            Some((key(&["5432", "a, b", "1000"]), 2))
+        );
+        assert_eq!(
+            parse_count("@counts[1000, 443]: 9", &by(&["user", "remote_port"])),
+            Some((key(&["1000", "443"]), 9))
+        );
     }
 }

@@ -2,7 +2,7 @@ use crate::ast::*;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-const COLUMNS: [&str; 4] = ["time", "pid", "name", "user"];
+const COLUMNS: [&str; 6] = ["time", "pid", "name", "user", "remote_ip", "remote_port"];
 
 fn field(row: &Row, column: &str) -> String {
     match column {
@@ -10,6 +10,8 @@ fn field(row: &Row, column: &str) -> String {
         "pid" => row.pid.to_string(),
         "name" => row.name.clone(),
         "user" => row.user.clone(),
+        "remote_ip" => row.remote_ip.clone(),
+        "remote_port" => row.remote_port.to_string(),
         _ => unreachable!(),
     }
 }
@@ -53,7 +55,7 @@ pub fn resolve_during(query: &Select, now: u64) -> Select {
 }
 
 fn compare(column: &str, a: &str, b: &str) -> Ordering {
-    if matches!(column, "time" | "pid" | "count") {
+    if matches!(column, "time" | "pid" | "remote_port" | "count") {
         let x: u64 = a.parse().unwrap_or(0);
         let y: u64 = b.parse().unwrap_or(0);
         x.cmp(&y)
@@ -125,6 +127,7 @@ mod tests {
             pid,
             name: name.to_string(),
             user: user.to_string(),
+            ..Default::default()
         }
     }
 
@@ -210,6 +213,7 @@ mod clause_tests {
             pid,
             name: name.to_string(),
             user: user.to_string(),
+            ..Default::default()
         }
     }
 
@@ -345,5 +349,38 @@ mod clause_tests {
             ask("SELECT user, COUNT(*) FROM processes DURING LAST 45 SECONDS WHERE pid > 9 AND name != 'bash' GROUP BY user ORDER BY COUNT(*) DESC LIMIT 1"),
             vec![vec!["alice", "2"]]
         );
+    }
+
+    // the same clauses work on connections, and ports compare as numbers
+    #[test]
+    fn test_connections() {
+        let conn = |time: u64, name: &str, ip: &str, port: u32| Row {
+            time,
+            pid: 7,
+            name: name.to_string(),
+            user: "alice".to_string(),
+            remote_ip: ip.to_string(),
+            remote_port: port,
+        };
+        let rows = vec![
+            conn(100, "psql", "10.0.0.5", 5432),
+            conn(101, "curl", "93.184.215.14", 443),
+            conn(102, "psql", "10.0.0.5", 5432),
+            conn(103, "curl", "::1", 8080),
+        ];
+        let ask = |text: &str| match parse(text) {
+            Some(Stmt::Select(q)) => run(&q, &rows).rows,
+            _ => panic!("did not parse: {}", text),
+        };
+        assert_eq!(
+            ask("SELECT remote_port, COUNT(*) FROM connections GROUP BY remote_port ORDER BY count DESC"),
+            vec![vec!["5432", "2"], vec!["443", "1"], vec!["8080", "1"]]
+        );
+        assert_eq!(
+            ask("SELECT name, remote_ip FROM connections WHERE remote_port > 1000 AND name != 'psql'"),
+            vec![vec!["curl", "::1"]]
+        );
+        assert_eq!(ask("SELECT remote_port FROM connections ORDER BY remote_port LIMIT 1"), vec![vec!["443"]]);
+        assert_eq!(ask("SELECT COUNT(*) FROM connections WHERE remote_ip = '10.0.0.5'"), vec![vec!["2"]]);
     }
 }
