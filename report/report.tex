@@ -31,8 +31,8 @@
 
 \title{SysQL: Recording and Querying Process Events with\\
 In-Kernel Filters and a Static Query Analyzer}
-\author{Shray Arora \and Lekhit Borole \and \todo{other group members, if any}\\[4pt]
-ECS 240, UC Davis --- Final Project Report}
+\author{Shray Arora \qquad Lekhit Borole\\[4pt]
+ECS 240, UC Davis, Final Project Report}
 \date{December 2026}
 
 \begin{document}
@@ -43,40 +43,49 @@ ECS 240, UC Davis --- Final Project Report}
 
 \subsection{Problem domain and motivation}
 
-``What programs ran on this machine, when, and as which user?'' is a basic question in
-debugging, security auditing and performance work. A build that is mysteriously slow, a cron job that
-should not exist, or a \code{curl} running as root are all answered by a history of
-process starts. Existing tools sit at two ends. Ad-hoc tracing tools such as
-bpftrace~\cite{bpftrace} and DTrace~\cite{cantrill2004} are powerful but ask the user to write a
-small kernel program by hand, and they print events instead of keeping them. Monitoring
-agents such as osquery~\cite{osquery} expose a clean SQL interface, but record a wide,
-fixed set of events in user space and filter them only afterwards.
+Operating systems are continuously generating valuable data. The OS plays a role in starting and
+terminating processes, accessing files, and establishing network connections within milliseconds.
+Let us consider a server that experiences an unexplained performance spike. It is very possible
+that the responsible process may have terminated by the time the engineer has a look. Tools such
+as osquery make OS information accessible through widely used SQL queries with event logging, but
+they collect a wide, fixed set of events and filter them only afterwards~\cite{osquery}. Tracing
+tools such as bpftrace~\cite{bpftrace} and DTrace~\cite{cantrill2004} can watch exactly the events
+we want, but the user has to write a kernel program by hand, and the events are printed, not kept.
 
-We wanted the convenience of the second with the efficiency of the first: a
-declarative language where \emph{what to record} is compiled into a filter that
-runs inside the kernel, so that unwanted events are discarded before they cost
-anything, and \emph{what to ask} is answered by plain SQL-like queries over what was
-kept. This is the same idea as the BSD Packet Filter~\cite{mccanne1993}: push the
-predicate to where the data is produced.
+It is not practical to record every OS event as a busy system can generate enormous amounts of
+activity introducing large overhead on the machine. Pasquier et al.\ found that excess data
+generation and performance overhead are major hurdles in activity recording across a
+system~\cite{pasquier2017}. Similarly, Solleza et al.\ show that monitoring with such high
+frequency must strike a balance with the amount of data captured, query performance, and resource
+consumption~\cite{solleza2022}. Recording fewer events reduces this overhead, but it also means
+losing information that may be important later. This raises an interesting question of how can we
+minimize the cost of recording OS activity while ensuring that we have enough information to
+answer questions about its past?
 
-Once recording is cheap and selective, a second question appears. The recorded log only
-contains what some past \code{RECORD} let through, so many queries can be answered
-from the recording rules alone, without reading the log. If someone recorded only
-\code{curl} and asks about \code{ssh}, the answer is empty. Seeing that statically
-saves the scan of the log. This is the question our static analyzer answers.
+SysQL addresses these challenges through programming language design. The language is modelled on SQL and
+allows users to record OS events and query the history of the OS. A compiler translates recording
+conditions into eBPF filters that execute directly in the Linux kernel. This way, like the BSD
+Packet Filter~\cite{mccanne1993}, it discards irrelevant events before they are transferred to
+userspace. An interpreter executes queries over the recorded history with a static analyzer
+checking whether enough information was captured to answer them. Since the history only holds
+what past recordings let through, the analyzer can answer some queries without reading the log
+at all.
+
+Let's consider a developer investigating unexpected connections to a PostgreSQL database. SysQL allows them to
+maintain the history of an activity, such as connecting to a specific database port with
+\code{RECORD connections WHERE remote\_port = 5432 FOR 3600}. Later, using SysQL, they can query
+when those connections occurred and which process initiated them. A key objective was to benchmark
+SysQL against osquery to see whether in-kernel filtering reduces CPU overhead, data transfer, and event loss
+(Section~\ref{sec:results}).
 
 \subsection{Proposed language}
 
-SysQL has two statements. \code{RECORD} says what to watch for and for how long;
-\code{SELECT} asks questions about what was recorded. A typical session:
+SysQL has two statements. \code{RECORD} says what to watch for and for how long, and
+\code{SELECT} asks questions about what was recorded. A typical session is below.
 
 \begin{lstlisting}
 sysql> RECORD processes WHERE name = 'curl' FOR 30
-* recording RECORD processes WHERE name = 'curl' FOR 30
-  + 2026-11-23 03:20:05  curl             pid 2422102  ubuntu
-  + 2026-11-23 03:20:05  curl             pid 2422107  root
 ok recorded 2 events in 30s
-
 sysql> SELECT time, pid, user FROM processes WHERE name = 'curl'
 | time                | pid     | user   |
 | 2026-11-23 03:20:05 | 2422102 | ubuntu |
@@ -84,106 +93,130 @@ sysql> SELECT time, pid, user FROM processes WHERE name = 'curl'
 (2 rows)
 \end{lstlisting}
 
-There is one table, \code{processes}, with four columns: \code{time} (when the
-program started), \code{pid}, \code{name} (the kernel's \code{comm}, at most
-15 bytes) and \code{user}. Conditions are conjunctions of equalities.
-(Output in this report is shown with ASCII instead of the box-drawing characters SysQL prints.)
+There are two tables. \code{processes} has \code{time} (when the program started), \code{pid},
+\code{name} (the kernel's \code{comm}, at most 15 bytes) and \code{user}, and \code{connections}
+adds \code{remote\_ip} and \code{remote\_port} for outgoing TCP connections. \code{RECORD} filters
+with \code{=} and can also count in the kernel (\code{RECORD COUNT(*) ... GROUP BY name}).
+\code{SELECT} also has \code{!= < > <= >=}, \code{DURING LAST}, \code{COUNT(*)}, \code{GROUP BY},
+\code{ORDER BY} and \code{LIMIT}. (Output is shown in ASCII instead of SysQL's box characters.)
 
 \subsection{Proposed tool}
 
-The tool is a compiler, a recorder, an interpreter, and a static analyzer:
+The tool is a compiler, a recorder, an interpreter, and a static analyzer.
 \begin{itemize}
 \item The \textbf{compiler} turns a \code{RECORD} into a bpftrace program whose
 probe predicate is the \code{WHERE} clause, so the filter runs in the kernel as eBPF.
 \item The \textbf{recorder} runs that program for the requested time and appends the
-events that pass to \code{events.log}, and the rule itself to \code{history.txt}.
-\item The \textbf{interpreter} evaluates a \code{SELECT} over \code{events.log}.
+events that pass to the table's log, and the rule itself to \code{history.txt}.
+\item The \textbf{interpreter} evaluates a \code{SELECT} over that log.
 \item The \textbf{static analyzer} reads the compiled bpftrace programs of all past
 recordings and decides, before the interpreter runs, whether the \code{SELECT} can
 possibly return a row. If not, SysQL answers with an empty table without reading the log.
-The analyzer \emph{over-approximates}: it never skips a query that has answers, but it
+The analyzer \emph{over-approximates}, i.e., it never skips a query that has answers, but it
 may run a query that turns out empty.
 \end{itemize}
 
 \subsection{Scope and related work}
 
-\textbf{In scope:} process starts on Linux (the \code{sched\_process\_exec}
-tracepoint), equality and \code{AND} in both statements, an interactive shell, a
-comparison against osquery, and a sound analyzer for \code{SELECT}.
-\textbf{Out of scope:} other tables (files, network), \code{<}, \code{>},
-\code{OR}, aggregation, time ranges, and remote or multi-machine collection.
+\textbf{Scope.} SysQL records process starts and outgoing TCP connections on Linux. \code{RECORD}
+filters with \code{=} and \code{AND} inside the kernel, and can also count there. \code{SELECT}
+adds comparisons, time windows, counting, grouping, sorting and limits, and the analyzer checks
+every \code{SELECT} on processes. Files, incoming connections, \code{OR}, joins, reconstructing
+the OS state at a past time, and multi-machine collection are out of scope.
 
-\emph{Tracing.} DTrace~\cite{cantrill2004} introduced safe dynamic instrumentation of
-production systems with a predicate language evaluated in the kernel; bpftrace~\cite{bpftrace}
-brings the same model to Linux on top of eBPF~\cite{gregg2019}. SysQL is a front end for this model:
-it generates the bpftrace program instead of asking the user to write it, and it
-keeps the results so they can be queried later. \emph{Packet filtering.} BPF~\cite{mccanne1993}
-showed that evaluating a filter where events are produced avoids copying data that is
-then discarded; our benchmark (Section~\ref{sec:results}) measures this for process events.
-\emph{Endpoint monitoring.} osquery~\cite{osquery} exposes the operating system as SQL tables, but
-its event tables record everything and filter at query time. \emph{Query answering.}
-Our analyzer is a small instance of answering queries using views~\cite{levy1995,halevy2001}:
-each recording is a materialized view defined by a conjunctive selection, and the
-analyzer checks whether the query can intersect any view, which for conjunctions of
-equalities reduces to a per-column check (a special case of conjunctive-query
-reasoning~\cite{chandra1977}). It is designed as an abstract
-interpretation~\cite{cousot1977,nielson1999} of the compiled programs: each program is
-mapped to an abstract ``box'' that over-approximates the rows it can write.
+\textbf{Related work.} osquery already allows users to query OS information using SQL and supports
+event logging~\cite{osquery}. SysQL is similar, but its main focus is on efficiently recording
+Linux process and network activity. While osquery collects every event and filters at query time,
+SysQL uses a compiler to move the filtering conditions directly into the Linux kernel, as the BSD
+Packet Filter~\cite{mccanne1993} does for network packets. Existing tools such
+as DTrace~\cite{cantrill2004} and bpftrace~\cite{bpftrace,gregg2019} already support kernel-level
+filtering, but the user writes the kernel program by hand and the events are printed, not kept.
+BeeHouse explores compiling SQL queries into eBPF~\cite{beehouse}. SysQL combines these ideas with
+a SQL-like interpreter, historical queries, and static analysis to determine whether recorded
+information is sufficient to answer a query.
+
+For the analyzer, each recording acts like a saved view of the events, so asking whether a query
+could match anything recorded is a case of answering queries using views~\cite{levy1995,halevy2001}.
+Since conditions are joined with \code{AND}, this can be checked one column at a time, a special
+case of conjunctive-query reasoning~\cite{chandra1977}. The analyzer is an abstract
+interpretation~\cite{cousot1977,nielson1999} of the compiled programs, mapping each one to a
+``box'' of rows it could have written.
 
 \subsection{Response to proposal feedback}
 
-\todo{Summarize the feedback you got on the proposal and presentation, and what you changed
-in response. This subsection is optional; delete it if there is nothing to add.}
+The feedback asked how a \code{RECORD} goes from a command to a table form. The compiler turns it into a
+bpftrace program whose filter is the \code{WHERE} clause. bpftrace loads that filter into the
+kernel as eBPF, where it runs on every event, and only matching events are printed to SysQL, which
+appends them to a log that \code{SELECT} reads (Section~4). It also asked whether the analyzer can
+tell ``nothing happened'' apart from ``nothing was recorded''. It can, since every recording's
+filter and start and end times are kept in a history file. When no recording could have kept a
+matching row, SysQL points that out explicitly, for example when the query asks about a time
+before any recording ran. Otherwise an empty answer from the log means no matching event occurred. Events
+dropped by bpftrace itself are not tracked, though SysQL lost none in our benchmarks. We state the
+analyzer and its soundness precisely in Section~\ref{sec:analyzer-sem}. We did not build a model
+of the whole OS state, so INPUT is the recorded logs plus the kernel's events, and only filtered
+rows are stored. Finally, an invalid statement such as \code{DURING LAST 0 MINUTES} or
+\code{pid > 'abc'} never crashes. It prints an error and changes nothing (Section~3).
 
-%======================================================================
 \section{Goals}
 
-\todo{Check these against the exact wording of your proposal; they are reconstructed
-from the repository, where the analyzer existed as a planned stub from the first commit.}
-
+\textbf{Minimum goal.} \emph{All achieved.}
 \begin{itemize}
-\item \textbf{Minimum goal} --- a parser for \code{RECORD}/\code{SELECT} and a compiler from
-\code{RECORD} to a bpftrace program that records filtered process starts.
-\emph{Achieved.}
-\item \textbf{Target goal} --- keep recordings on disk, answer \code{SELECT} over them with an
-interpreter, provide an interactive shell, and show the in-kernel filter is cheaper than
-filtering afterwards (benchmark against osquery). \emph{Achieved.}
-\item \textbf{Reach goal} --- a static analyzer that uses the compiled recording programs to decide
-whether a \code{SELECT} needs to be run at all, soundly (never skipping a query that has answers).
-\emph{Achieved.} A further reach item, richer operators (\code{<}, \code{OR}, \code{COUNT},
-time ranges), was \emph{not} achieved.
+\item A working Rust parser and interpreter supporting \code{SELECT}, \code{FROM}, \code{WHERE} and \code{RECORD}.
+\item Capture process and network events using eBPF (process starts and outgoing TCP connections).
+\item Apply basic kernel-level filters and store matching events for historical queries.
 \end{itemize}
 
-The main change was in the analyzer's goal. Originally it was a hook that could print a
-warning about a query. We made it a decision procedure with a soundness requirement, and that
-requirement forced a change in the recorder (Section~\ref{sec:challenges}).
+\textbf{Target goal.} \emph{Mostly achieved.}
+\begin{itemize}
+\item \code{DURING} and aggregations (\code{COUNT(*)}, \code{GROUP BY}, \code{ORDER BY},
+\code{LIMIT}) are achieved, along with static analysis of the recording history. \code{AS OF} and
+joins are not.
+\item Process-state reconstruction is not achieved.
+\item Benchmarking kernel-level filtering against userspace filtering and osquery, measuring CPU
+overhead, data transfer, and dropped events, is achieved.
+\end{itemize}
+
+\textbf{Reach goal.} \emph{Achieved.} \code{RECORD COUNT(*) ... GROUP BY} counts inside the
+kernel, so only the totals are transferred. On a synthetic CI workload, SysQL used 28 to 180 times less CPU
+than osquery, lost no events, and answered queries about 70 times faster (Section~\ref{sec:results}).
+
+\textbf{How the goals changed.} \code{AS OF} and process-state reconstruction need process exits
+and a model of the OS state at every point in time, which we did not get to. We spent that time on
+the analyzer and on counting in the kernel instead. The analyzer's goal also changed. In the
+proposal it only checked whether a history was incomplete. We made it decide, soundly, when a
+query can be answered without reading the log at all, and say why. Because the analyzer is sound
+it never skips a query that has answers.
 
 %======================================================================
 \section{Syntax and semantics}
 
 \subsection{Grammar}
 
-Keywords (\code{RECORD SELECT FROM WHERE AND FOR}) are case-insensitive. Table and
-column names are case-sensitive. Whitespace separates tokens and is otherwise ignored.
-Any character outside the grammar (e.g.\ \code{;}, \code{<}, \code{!}) is a lexical error;
-a single trailing \code{;} is stripped before parsing.
+Keywords (the upper-case words below) are case-insensitive. Table and column names are
+case-sensitive. Whitespace separates tokens and is otherwise ignored.
 
 \begin{lstlisting}
 stmt    ::= record | select
-record  ::= RECORD table [ WHERE conds ] FOR num
-select  ::= SELECT cols FROM table [ WHERE conds ]
-cols    ::= '*' | column { ',' column }
+record  ::= RECORD [ COUNT(*) FROM ] table [ WHERE conds ] [ GROUP BY cols ] FOR num
+select  ::= SELECT items FROM table [ DURING LAST num unit ] [ WHERE conds ]
+            [ GROUP BY cols ] [ ORDER BY item [ ASC | DESC ] ] [ LIMIT num ]
+items   ::= '*' | item { ',' item }
+item    ::= column | COUNT(*)
+cols    ::= column { ',' column }
 conds   ::= cond { AND cond }
-cond    ::= column '=' value
+cond    ::= column op value
+op      ::= '=' | '!=' | '<' | '>' | '<=' | '>='
 value   ::= string | num
-table   ::= processes
-column  ::= time | pid | name | user
+unit    ::= SECOND[S] | MINUTE[S] | HOUR[S] | DAY[S]
+table   ::= processes | connections
+column  ::= time | pid | name | user | remote_ip | remote_port
 string  ::= "'" { any char except "'" } "'"  |  '"' { any char except '"' } '"'
 num     ::= digit { digit }            (must fit in 64 bits)
 \end{lstlisting}
 
-A second example program, recording everything for a minute and then asking two questions,
-one of which the analyzer answers without reading the log:
+A second example program, recording root's programs for a minute and then asking two questions,
+one of which the analyzer answers without reading the log.
 
 \begin{lstlisting}
 sysql> RECORD processes WHERE user = 'root' FOR 60
@@ -193,138 +226,140 @@ sysql> SELECT pid FROM processes WHERE user = 'alice'
   #1 RECORD processes WHERE user = 'root' FOR 60: kept only user = uid 0 (shown as 'root')
 \end{lstlisting}
 
-\subsection{Semantic domains}
+\subsection{INPUT, programs and OUTPUT}
 
-\textbf{Inputs and outputs.} A SysQL statement runs against a \emph{state}
-$\sigma = (L, H, P)$ and, for \code{RECORD}, the machine's stream of process-start events $E$.
+\textbf{INPUT} is a triple $(F, E, t_0)$.
 \begin{itemize}
-\item $L$ (\code{events.log}) is a list of rows $r = (t, p, u, c)$: wall-clock seconds
-$t \in \mathbb{N}$, process id $p < 2^{32}$, user id $u < 2^{32}$, and name $c$, a byte string of
-length $\le 15$.
-\item $H$ (\code{history.txt}) is a list of entries $(s, e, \rho)$: start second $s$, end second
-$e \in \mathbb{N} \cup \{\bot\}$ ($\bot$ = unfinished), and the \code{RECORD} statement $\rho$.
-\item $P$ (\code{/etc/passwd}) is a list of pairs $(n, f)$ of user name and uid field.
-\item An event $\epsilon = (\tau, p, u, c) \in E$ has $\tau$ in nanoseconds since boot. bpftrace
-converts it to wall time as $\mathit{wall}(\tau) = \lfloor (B + \tau)/10^9 \rfloor$, where $B$ is the boot time.
+\item $F$ is the files SysQL keeps. These are a log per table (\code{events.log} and
+\code{connections.log}), \code{counts.log}, the history $H$ (\code{history.txt}) of every
+recording with its start and end time, and \code{/etc/passwd} for user names.
+\item $E$ is the events the kernel reports, in time order. An event has a time in seconds, a pid,
+a user id and a program name of at most 15 bytes, plus a remote address and port for a connection.
+\item $t_0$ is the clock when SysQL starts.
 \end{itemize}
-\textbf{Outputs.} $\sem{\code{RECORD}}$ produces a new state $(L', H', P)$ and a count on the
-terminal. $\sem{\code{SELECT}}$ produces a table: a list of column names and a list of rows of
-strings. A statement that does not parse produces an error message and leaves $\sigma$ unchanged.
+A \textbf{program} is the statements $s_1 \ldots s_n$ typed into the shell. The \textbf{OUTPUT} is
+the list of tables SysQL prints (column names and rows of text), with $\mathsf{err}$ for an invalid
+statement. Progress lines and the analyzer's explanations are messages, not output. To keep things
+simple, a \code{SELECT} takes no time and \code{RECORD ... FOR} $N$ takes exactly $N$ seconds.
 
-\textbf{Auxiliary functions.} $\mathit{dec}(n)$ is the canonical decimal string of $n$.
-A value token means $\mathit{val}(\text{string } s) = s$ or
-$\mathit{val}(\text{num } n) = \mathit{dec}(n)$. So the unquoted \code{pid = 042} means
-\code{pid = '42'}, while the quoted \code{pid = '042'} is the literal string \code{042}. User names and ids are related through $P$:
-\[
-\mathit{name}_P(u) = \begin{cases} n & \text{the first } (n, f) \in P \text{ with } f = \mathit{dec}(u)\\
-\mathit{dec}(u) & \text{if there is none}\end{cases}
-\]
-\[
-\mathit{uid}_P(v) = \begin{cases} m & v = \mathit{dec}(m),\ m < 2^{32}\\
-f & \text{the first } (v, f) \in P\\
-2^{32}-1 & \text{otherwise.}\end{cases}
-\]
-The value a row shows in each column is
-$\mathit{show}_P(r, \code{time}) = \mathit{dec}(t)$,
-$\mathit{show}_P(r, \code{pid}) = \mathit{dec}(p)$,
-$\mathit{show}_P(r, \code{name}) = c$,
-$\mathit{show}_P(r, \code{user}) = \mathit{name}_P(u)$.
+\subsection{Steps}
 
-\subsection{SELECT}
-
-Let $q = \code{SELECT } \bar{k} \code{ FROM processes WHERE } C$ with
-$C = \{(a_1, v_1), \ldots, (a_m, v_m)\}$ ($m = 0$ when there is no \code{WHERE}),
-and $\code{*} \equiv \code{time, pid, name, user}$. Then
-\[
-\sem{q}(L, H, P) = \Big(\bar{k},\ \big[\, (\mathit{show}_P(r, k))_{k \in \bar{k}} \;\big|\; r \in L,\ \textstyle\bigwedge_{j=1}^{m} \mathit{show}_P(r, a_j) = \mathit{val}(v_j) \,\big]\Big)
-\]
-in log order, keeping duplicates. Equality is string equality, so conditions on the same column
-with different values can never hold together. Lines of \code{events.log} that do not have
-the form \textit{number number number text} are ignored. Display then renders \code{time}
-as a UTC date. The analyzer (Section~\ref{sec:analyzer-sem}) does not change this meaning;
-it only decides how the table is computed.
+A configuration is $(S, F, t, \mathrm{OUT})$. $S$ is the list of statements still to run, $F$ the
+files, $t$ the clock, and $\mathrm{OUT}$ the output so far. We start at
+$c_0 = (s_1 \ldots s_n, F, t_0, \varepsilon)$, where $\varepsilon$ is the empty list, and each step
+($\to$) runs the first statement. We write $s\,S$ for statement $s$ followed by the rest $S$, and
+$\mathrm{OUT}\ x$ for $\mathrm{OUT}$ with $x$ added at the end. Below, $\rho$ is \code{RECORD }$T$\code{ WHERE }$C$\code{ FOR }$N$ (table $T$, conditions
+$C$, $N$ seconds), $\kappa$ is \code{RECORD COUNT(*) FROM }$T$\code{ WHERE }$C$\code{
+GROUP BY }$G$\code{ FOR }$N$ (grouped columns $G$), and $q$ is any \code{SELECT}.
+\begin{align*}
+(s\,S, F, t, \mathrm{OUT}) &\to (S, F, t, \mathrm{OUT}\ \mathsf{err}) \qquad \text{if } s \text{ does not parse or breaks a rule}\\
+(\rho\,S, F, t, \mathrm{OUT}) &\to (S, F[\mathit{log}_T \mathrel{+}= K, H \mathrel{+}= (\rho, t, t{+}N)], t{+}N, \mathrm{OUT})\\
+(\kappa\,S, F, t, \mathrm{OUT}) &\to (S, F[\mathit{counts} \mathrel{+}= Q, H \mathrel{+}= (\kappa, t, t{+}N)], t{+}N, \mathrm{OUT}\ Q)\\
+(q\,S, F, t, \mathrm{OUT}) &\to (S, F, t, \mathrm{OUT}\ \mathit{answer}(q, F, t))
+\end{align*}
+$F[\mathit{log}_T \mathrel{+}= K, H \mathrel{+}= e]$ is $F$ with rows $K$ added to table $T$'s log and
+entry $e$ added to the history. $K$ and $Q$ are defined in Section 3.4 and $\mathit{answer}$ in
+Section 3.5. $(\mathrm{INPUT}, \mathit{prog}, \mathrm{OUTPUT})$ is in the semantics if and only
+if $c_0 \to \cdots \to (\varepsilon, F', t', \mathrm{OUTPUT})$ for some files $F'$ and clock $t'$. Exactly one rule fits each statement, so the semantics is deterministic and every program
+ends after $n$ steps.
 
 \subsection{RECORD}
 
-Let $\rho = \code{RECORD processes WHERE } C \code{ FOR } N$. The compiler maps each condition
-to a bpftrace comparison and joins them with \code{\&\&}:
-\begin{align*}
-\mathit{test}(\code{name}, v) &= (\code{comm} = \mathit{val}(v)), & \mathit{test}(\code{pid}, v) &= (\code{pid} = v),\\
-\mathit{test}(\code{user}, v) &= (\code{uid} = \mathit{uid}_P(v)), & \mathit{test}(\code{time}, v) &= (\code{nsecs} = v).
-\end{align*}
-Let $\varphi_C(\epsilon) = \bigwedge_{(a,v) \in C} \mathit{test}(a, v)(\epsilon)$ (true when $C = \emptyset$), and let
-$E_{[s, s+N]}$ be the process starts from when bpftrace attaches until its \code{interval:s:N}
-timer fires. Then
-\[
-\sem{\rho}(E, L, H, P) = \big(L \mathbin{+\!\!+} [\, (\mathit{wall}(\tau), p, u, c) \mid \epsilon \in E_{[s,s+N]},\ \varphi_C(\epsilon) \,],\ \ H \mathbin{+\!\!+} h,\ P\big)
-\]
-where $h = [(s, \bot, \rho), (s, e, \rho)]$ if at least one row was written and $[(s, e, \rho)]$ otherwise,
-and $e$ is the wall second at which bpftrace exited. When reading $H$, an entry $(s, e, \rho)$ cancels
-one earlier $(s, \bot, \rho)$. An unfinished entry left over (SysQL killed mid-recording) stays
-$\bot$. If bpftrace fails before writing any row, $\sigma$ is unchanged. \code{RECORD} needs Linux;
-elsewhere it is an error with no effect.
+$K$ is the events of table $T$ in $E$ whose time is between $t$ and $t{+}N$ and which pass the
+conditions $C$. This is the filter the compiler puts in the kernel, so the other events never leave
+it. An event passes $C$ when every condition holds, with $v$ the value in it. \code{name = }$v$ needs the name to equal $v$
+exactly, \code{user = }$v$ compares user ids (looking $v$ up in \code{/etc/passwd}), and \code{pid}
+and \code{remote\_port} compare numbers.
+A \code{RECORD COUNT(*)} sees the same events $K$ but keeps only $Q$, a table with one row per
+value of the columns $G$ and how many events had it, largest count first.
 
-Two edge cases are worth stating precisely, because they are where the implementation
-differs from the intuitive meaning. (1) A name longer than 15 bytes can never equal a kernel
-\code{comm}, so \code{RECORD ... WHERE name = 'a-very-long-name'} records nothing.
-(2) \code{time = v} compiles to \code{nsecs == v}, nanoseconds since boot, not the
-wall-clock second shown in the \code{time} column. So a time condition in \code{RECORD}
-almost never matches. This is a bug we document rather than hide (Section~\ref{sec:challenges}).
+\subsection{SELECT}
+
+$\mathit{answer}(q, F, t)$ runs the clauses of $q$ in this order on the log of its table, skipping any
+that are missing.
+\begin{enumerate}
+\item \code{DURING LAST} $d$ ($d$ seconds) adds the condition \code{time >= }$t - d$, with $t$ the clock.
+\item \code{WHERE} keeps the rows where every condition holds, in log order. \code{=} and
+\code{!=} compare text, with \code{user} shown as its name. \code{< > <= >=} compare numbers.
+\item \code{GROUP BY} or \code{COUNT(*)} turns rows with the same grouped values into one row with a
+\code{count}. Without \code{GROUP BY}, all rows are one group.
+\item \code{ORDER BY} sorts (\code{time}, \code{pid}, \code{remote\_port} and \code{count} as numbers,
+the rest as text), and \code{LIMIT} $m$ keeps the first $m$ rows.
+\item The listed columns are kept, in order. \code{*} means every column of the table.
+\end{enumerate}
+
+\subsection{Design choices}
+
+\begin{itemize}
+\item An invalid statement never crashes SysQL. It outputs $\mathsf{err}$ with a message and changes
+no files. \code{time < 'yesterday'} is invalid, since \code{<} needs a number.
+\item \code{time = 'yesterday'} is valid and matches nothing, since \code{=} compares text and
+times are written as seconds. For the same reason \code{pid = '042'} does not match pid 42.
+\item A name longer than 15 bytes never matches, since the kernel keeps only 15.
+\item \code{COUNT(*)} over no rows gives one row, \code{0}. \code{ORDER BY} keeps ties in log order.
+\end{itemize}
 
 \subsection{The analyzer}\label{sec:analyzer-sem}
 
-The analyzer $A(\hat{H}, q, P)$ takes the \emph{compiled} program $\mathit{prog}(\rho)$ of every
-history entry and returns $\mathsf{Skip}$ or $\mathsf{Run}$. Each program is abstracted to a
-\emph{box} $\beta = (\pi, [\ell, h])$, where $\pi$ maps each column to a single value or
-$\top$ (any), and $[\ell, h] = [s - 300, e + 300]$ ($h = \infty$ when $e = \bot$).
-The concretization $\gamma(\beta)$ is the set of rows that agree with every non-$\top$ pin and
-whose time lies in $[\ell, h]$. A conjunct \code{x == lit} of the filter pins the column whose
-\code{printf} argument is exactly \code{x}; other conjuncts are dropped. A name pin is cut to 15 bytes.
-Two different pins on one column, or a pid/uid pin $\ge 2^{32}$, make $\gamma(\beta) = \emptyset$.
-A program or filter of any other shape gives $\pi = \top$ everywhere.
-$A$ returns $\mathsf{Skip}$ iff $q$'s conditions contradict each other or, for every entry,
-some column of $q$ conflicts with the box, compared through $\mathit{show}_P$.
-When the answer is $\mathsf{Skip}$, SysQL prints the empty table $(\bar{k}, [\,])$; otherwise it computes $\sem{q}$.
+Before reading a log, SysQL asks the analyzer $A(q, H)$, which says $\mathsf{Skip}$ or
+$\mathsf{Run}$. It may only say $\mathsf{Skip}$ when the log cannot change the answer.
+\[
+A(q, H) = \mathsf{Skip} \implies \mathit{answer}(q, F, t) = \mathit{answer}(q, F \text{ with an empty log}, t)
+\]
+On $\mathsf{Skip}$ SysQL prints the right side, so the analyzer never changes what a query means.
 
-\begin{lemma}[Over-approximation]
-Every row a recording $\rho$ writes is in $\gamma(\beta(\mathit{prog}(\rho)))$.
+\textbf{The box of a recording.} The analyzer reads each recording's compiled bpftrace program in
+$H$ and turns it into a box, an over-approximation of the rows it could have written.
+\begin{itemize}
+\item Each column is either pinned to one value or ``any''. Only a filter condition \code{x == v}, with \code{x} a printed
+variable (such as \code{comm}) and \code{v} a value, pins a column. The rest of the filter is dropped, and a name pin is cut to
+15 bytes.
+\item The time window runs from 300 seconds before the start to 300 seconds after the end, for clock
+differences. A recording that was killed has no end, so its window stays open.
+\item Two different pins on one column, or a pid or uid of $2^{32}$ or more, make the box empty. A
+program it cannot read gets ``any'' everywhere.
+\end{itemize}
+The query gets a box the same way from its \code{=} and time conditions. Its other conditions are
+ignored, which only makes $\mathsf{Run}$ more likely. $A$ says $\mathsf{Skip}$ when nothing was
+recorded, when the query contradicts itself (like two different names), or when every recording's
+box is empty or misses the query's box in some column. Users are compared by the name
+\code{/etc/passwd} shows for the pinned uid. Only \code{processes} recordings that keep rows are used.
+For \code{connections}, SysQL skips only when nothing was ever recorded.
+
+\begin{lemma}
+Every row a recording writes lies in its box.
 \end{lemma}
-\emph{Sketch.} Dropping a conjunct of a conjunction only enlarges the accepted set. A kept conjunct
-\code{x == lit} on a variable printed bare forces that printed column to equal \code{lit}.
-\code{comm} holds at most 15 bytes. Every event is printed between the recorder's start and end
-clock readings, padded by 300\,s for clock skew.
+\emph{Sketch.} Dropping a condition only lets more rows through. A kept \code{x == v} forces that
+column to $v$, the kernel keeps at most 15 bytes of a name, and every row is printed while the
+recording runs.
 
 \begin{theorem}[Soundness]
-If every row of $L$ was written by some entry of $H$ and $A(\hat{H}, q, P) = \mathsf{Skip}$,
-then $\sem{q}(L, H, P)$ has no rows.
+If every row of the log was written by a recording in $H$ and $A(q, H) = \mathsf{Skip}$, then no
+row satisfies $q$'s conditions, so the equation above holds.
 \end{theorem}
-\emph{Sketch.} A box is a product of per-column sets, and $q$ is a conjunction of per-column
-equalities, so $q$ meets $\gamma(\beta)$ iff it meets every column. $\mathsf{Skip}$ means that, for every
-entry, one column fails. By the lemma, every row of $L$ lies in some $\gamma(\beta)$, so no row
-satisfies $q$. The hypothesis ``every row was written by some entry'' is what the recorder's
-unfinished history lines guarantee.
+\emph{Sketch.} Boxes and conditions both work one column at a time, so if one column misses, no
+row of that recording matches. By the lemma every row is in some recording's box. The recorder
+writes an unfinished line to $H$ before the first row, so the assumption holds even if SysQL is
+killed.
+
 
 %======================================================================
 \section{Implementation}
 
 \subsection{Tool and language selection}
 
-SysQL is written in Rust (edition 2024), one crate with a single dependency, \code{rustyline},
-for line editing in the shell. Rust gave us algebraic data types for the syntax tree and
-\code{cargo test} for unit tests. Recording uses bpftrace~\cite{bpftrace} on Linux (Ubuntu, kernel 7.0,
-run in a Lima VM on macOS). Development and the analyzer's evaluation were also done on
-macOS, where \code{SELECT} works and \code{RECORD} reports that it needs Linux.
+SysQL is written in Rust (edition 2024) as one crate whose only dependency is \code{rustyline}, for
+line editing in the shell. Recording uses bpftrace 0.25~\cite{bpftrace} on Ubuntu (Linux 7.0) in a
+Lima VM on macOS, and the benchmark uses osquery 5.24.1~\cite{osquery}.
 
 \subsection{Incorporating existing tools}
 
-\textbf{bpftrace} compiles our generated script to eBPF, loads it into the kernel and prints
-matching events. We chose it over writing eBPF directly (e.g.\ with libbpf) because generating a
-one-line bpftrace program keeps the compiler small and readable; the cost is about 0.1\,s of
-start-up per \code{RECORD}, which we measured. \textbf{osquery}~\cite{osquery} was used only as the
-baseline in the benchmark. Everything else was written from scratch: the tokenizer and
-recursive-descent parser, the compiler, the recorder, the interpreter, the table renderer and
-date conversion, the shell, and the analyzer (including its reader for the bpftrace programs
-our compiler emits).
+\textbf{bpftrace} turns our generated program into eBPF, loads it into the kernel and prints what
+passes the filter. We chose it over writing eBPF directly (e.g.\ with libbpf) because it keeps the
+compiler small, at a cost of about 0.1\,s of start-up per \code{RECORD}. We use its exec and
+\code{inet\_sock\_set\_state} tracepoints and its \code{count()} maps. \textbf{osquery} is only the
+benchmark baseline. Everything else we wrote ourselves, the parser, compiler, recorder,
+interpreter, shell and analyzer.
 
 \subsection{Architecture of the code}
 
@@ -333,7 +368,7 @@ our compiler emits).
 \begin{tikzpicture}[
   node distance=5mm and 9mm,
   box/.style={draw, rounded corners, align=center, minimum height=8mm, font=\small},
-  file/.style={draw, align=center, minimum height=7mm, font=\small\ttfamily, fill=black!5},
+  file/.style={draw, align=center, minimum height=7mm, font=\scriptsize\ttfamily, fill=black!5},
   arr/.style={-{Latex}, thick}]
 \node[box] (parser) {parser.rs};
 \node[box, above right=of parser] (compiler) {compiler.rs\\\scriptsize RECORD $\to$ bpftrace};
@@ -341,7 +376,7 @@ our compiler emits).
 \node[box, below right=of parser] (analyzer) {analyzer.rs\\\scriptsize Skip / Run};
 \node[box, right=of analyzer] (interp) {interpreter.rs};
 \node[box, right=of interp] (display) {display.rs\\\scriptsize table};
-\node[file, right=of recorder] (files) {events.log\\history.txt};
+\node[file, right=of recorder] (files) {events.log\\connections.log\\counts.log\\history.txt};
 \node[box, left=of parser] (repl) {repl.rs / main.rs};
 \draw[arr] (repl) -- (parser);
 \draw[arr] (parser) -- node[above left, font=\scriptsize]{RECORD} (compiler);
@@ -350,44 +385,50 @@ our compiler emits).
 \draw[arr] (parser) -- node[below left, font=\scriptsize]{SELECT} (analyzer);
 \draw[arr] (analyzer) -- node[above, font=\scriptsize]{Run} (interp);
 \draw[arr] (interp) -- (display);
-\draw[arr, dashed] (analyzer.south) to[bend right=20] node[below, font=\scriptsize]{Skip: empty table} (display.south);
+\draw[arr, dashed] (analyzer.south) to[bend right=20] node[below, font=\scriptsize]{Skip, empty table} (display.south);
 \draw[arr, dotted] (files.south) to[bend left=10] node[right, font=\scriptsize, pos=0.4]{rows} (interp.north east);
 \draw[arr, dotted] (files.south west) to[bend right=10] node[left, font=\scriptsize, pos=0.35]{history, recompiled} (analyzer.north);
 \end{tikzpicture}
-\caption{Components of SysQL. Dotted arrows read files; the dashed path is taken when the analyzer
-proves the answer empty, in which case \code{events.log} is never opened.}
+\caption{Components of SysQL. Dotted arrows read files. The dashed path is taken when the analyzer
+proves the answer empty, and then no log is opened.}
 \label{fig:arch}
 \end{figure}
 
-Figure~\ref{fig:arch} shows the components; all of them are implemented. \code{ast.rs} holds the
-shared types (\code{Record}, \code{Select}, \code{Cond}, \code{Row}, \code{RecordRun}). \code{main.rs}
-dispatches a statement from the shell or the command line. For a \code{SELECT} it reads
-\code{history.txt}, recompiles every past \code{RECORD} with the same compiler, and hands the
-programs to the analyzer. Only on $\mathsf{Run}$ does it read \code{events.log} and call the
-interpreter. The generated program for \code{RECORD processes WHERE name = 'curl' AND user = 'root' FOR 30} is:
+All components in Figure~\ref{fig:arch} are implemented.
+For a \code{RECORD}, the recorder runs the compiled program and appends
+the rows to the table's log and the statement to \code{history.txt}. A \code{RECORD COUNT(*)} saves
+the totals to \code{counts.log} instead. For a \code{SELECT} on processes, \code{main.rs} recompiles
+the past \code{RECORD}s in \code{history.txt} and gives them to the analyzer, and only on
+$\mathsf{Run}$ reads \code{events.log}. There is no component for \code{AS OF} or process-state
+reconstruction, which we did not get to. The program generated for
+\code{RECORD processes WHERE name = 'curl' AND user = 'root' FOR 30} is below.
 \begin{lstlisting}
 tracepoint:sched:sched_process_exec /comm == "curl" && uid == 0/ { printf("%s %d %d %s\n", strftime("%s", nsecs), pid, uid, comm); }
 interval:s:30 { exit(); }
 \end{lstlisting}
+With \code{COUNT(*) ... GROUP BY name} the action becomes \code{@counts[comm] = count();}, a map
+that counts inside the kernel, so only the totals are printed at exit.
 
 \subsection{Development}
 
-Table~\ref{tab:loc} lists the modules. The most substantial pieces were:
+Table~\ref{tab:loc} lists the modules. The main pieces are below.
 
-\textbf{Parser, compiler, recorder.} A hand-written recursive-descent parser with a
-\code{diagnose} function that explains why a statement was rejected; a compiler that resolves user
-names to uids (the kernel only knows uids); and a recorder that streams bpftrace's output into the
-log, showing events live.
+\textbf{Parser.} A hand-written recursive-descent parser for every clause, then a check pass for the
+rules the grammar cannot say (columns per table, \code{<} only on numbers, what \code{RECORD} may
+filter or group by). A \code{diagnose} function explains why a statement was rejected.
 
-\textbf{Analyzer} (the largest module). It does not re-derive constraints from the syntax tree.
-It reads the bpftrace program the compiler produced, so it reasons about what actually ran in
-the kernel. It locates the \code{printf} and maps argument $i$ to log column $i$. It splits the
-predicate into \code{\&\&} conjuncts outside string literals and keeps those of the form
-\code{var == literal} on a variable printed bare. It then applies the kernel's limits and checks
-the query column by column, using the interpreter's own string comparisons (so
-\code{pid = '042'} is correctly unsatisfiable, and users are compared by the name the interpreter
-would display). Anything unfamiliar is treated as ``recorded everything''. When it skips, it
-explains which recording ruled the query out and why.
+\textbf{Compiler and recorder.} The compiler picks the tracepoint for the table, turns user names into
+uids, and makes the \code{WHERE} the probe's filter. For \code{COUNT(*)} it emits a \code{count()}
+map keyed by the grouped columns. The recorder streams bpftrace's output into the log, or reads the
+totals bpftrace prints at exit.
+
+\textbf{Interpreter.} It turns \code{DURING} into a time condition, then filters, groups, sorts
+(stably) and limits the rows.
+
+\textbf{Analyzer.} It reads the compiled bpftrace program rather than the syntax tree, so it reasons
+about what actually ran in the kernel. It maps the \code{printf} arguments to columns, keeps the
+\code{var == literal} conditions, and compares values the way the interpreter does. Anything it
+cannot read counts as ``recorded everything''. We extended it with time ranges.
 
 \begin{table}[h]
 \centering\small
@@ -395,14 +436,14 @@ explains which recording ruled the query out and why.
 \toprule
 module & code & tests & role \\
 \midrule
-\code{parser.rs} & 290 & 172 & tokenizer, parser, error diagnosis \\
-\code{compiler.rs} & 63 & 67 & \code{RECORD} $\to$ bpftrace \\
-\code{recorder.rs} & 193 & 64 & runs bpftrace; \code{events.log}, \code{history.txt} \\
-\code{interpreter.rs} & 38 & 78 & evaluates \code{SELECT} \\
-\code{analyzer.rs} & 520 & 369 & static analyzer \\
-\code{display.rs}, \code{repl.rs}, \code{main.rs}, \code{ast.rs} & 381 & 33 & shell, output, types \\
+\code{parser.rs} & 556 & 411 & tokenizer, parser, checks, error diagnosis \\
+\code{compiler.rs} & 93 & 136 & \code{RECORD} $\to$ bpftrace \\
+\code{recorder.rs} & 377 & 140 & runs bpftrace, logs, counts, history \\
+\code{interpreter.rs} & 119 & 267 & evaluates \code{SELECT} \\
+\code{analyzer.rs} & 569 & 556 & static analyzer \\
+\code{display.rs}, \code{repl.rs}, \code{main.rs}, \code{ast.rs} & 480 & 54 & shell, output, types \\
 \midrule
-total Rust & 1485 & 783 & plus 176 lines of benchmark scripts \\
+total Rust & 2194 & 1564 & 72 tests, plus 349 lines of benchmark scripts \\
 \bottomrule
 \end{tabular}
 \caption{Lines per module (code before the \code{\#[cfg(test)]} module, and test code after it).}
@@ -412,155 +453,163 @@ total Rust & 1485 & 783 & plus 176 lines of benchmark scripts \\
 \subsection{Challenges}\label{sec:challenges}
 
 \textbf{Addressed.}
-\emph{Making the analyzer's guarantee hold for the real system.} A Skip is only safe if the history
-explains every row in the log. The original recorder wrote the history line only after bpftrace
-exited successfully. A recording stopped with Ctrl-C, or one whose bpftrace failed part-way, left
-rows in \code{events.log} that no history entry explained, and the analyzer could then wrongly skip
-a query that had answers. We changed the recorder to write an unfinished entry
-\code{start - RECORD ...} just before the first row reaches the log, and a finished entry when
-bpftrace exits, failure included. An unfinished entry is treated as running until now, which also
-makes queries during a recording in another shell sound. Unreadable history lines, and a non-empty
-log with no history at all, are given to the analyzer as ``unknown'' recordings that force a Run.
-\emph{Matching the interpreter exactly.} The interpreter compares strings and shows uids as names,
-with the first \code{/etc/passwd} line winning. The analyzer must use the same rules or it is
-unsound. For example, a user listed second for a uid is never displayed, so a query for that name
-is correctly skipped. \emph{Reading generated code robustly.} The first version split \code{printf}
-arguments at every comma. It broke on \code{strftime("\%s", nsecs)} and fell back to ``recorded
-everything''. That was safe but useless, and the test suite caught it.
+(1) \textbf{Keeping the analyzer sound.} A skip is only safe if the history explains every row in
+the log, but a recording stopped with Ctrl-C left rows with no history line. We now write an
+unfinished history line before the first row, which counts as running until now.
+(2) \textbf{Testing the analyzer after adding time ranges.} A wrong skip silently hides real rows.
+We ran a randomized test of thousands of queries and also broke the code on purpose to check the
+tests notice. One break (\code{time = X AND time >= X}) went unnoticed, so we added tests for it.
+(3) \textbf{Counting in the kernel.} The kernel refused our first program, a loop over the map at
+exit (error -13). We read bpftrace's own printout instead, and raised its default limit of 4,096
+map keys.
+(4) \textbf{Connections.} We needed exactly one event per outgoing connection. We watch for the TCP
+state \code{SYN\_SENT}, the moment the first packet is sent.
+(5) \textbf{A fair benchmark.} osquery kept recording the programs our timing loop started. We
+froze its data by restarting it with auditing off before timing.
+(6) \textbf{Old bugs.} \code{RECORD ... WHERE time = v} filtered on nanoseconds since boot, so it
+is now rejected. The interpreter read \code{/etc/passwd} once per row, and reading it once took a
+200,000-row query from 0.67\,s to 0.02\,s.
 
 \textbf{Unaddressed.}
-(1) \code{RECORD ... WHERE time = v} compiles to a filter on \code{nsecs} (time since boot), so it
-does not mean what the \code{time} column means. The analyzer handles it soundly by ignoring that
-filter, but the compiler is not fixed. (2) If \code{/etc/passwd} changes between recording and
-querying, recompiling a rule like \code{user = 'alice'} can give a different uid than the one used
-at recording time. We assume it does not change. (3) A program name containing a newline could
-inject a fake line into \code{events.log}. This is a recorder issue that the analyzer does not model.
-(4) Logs written by an older SysQL next to a newer, non-empty history are not detected.
-(5) The interpreter re-reads \code{/etc/passwd} once per row, which dominates query time on large logs.
+(1) bpftrace can drop events under extreme load and SysQL does not track it, so the analyzer
+assumes every recording is complete. (2) Two recordings running at once log the same event twice.
+(3) If \code{/etc/passwd} changes between recording and querying, a name can map to another uid.
+(4) A program name containing a newline could inject a fake line into the log. (5) The analyzer
+only covers \code{processes}, and ignores \code{!=} and \code{pid} comparisons. (6) A
+\code{SELECT} reads the whole log, so very large logs would need an index. (7) We do not know how
+to support \code{AS OF} and process-state reconstruction without recording every process exit,
+which brings back the overhead SysQL avoids.
+
+
+
 
 %======================================================================
 \section{Results}\label{sec:results}
 
-\textbf{What runs.} Every statement in the grammar is implemented: recording with in-kernel
-filters, the interactive shell (\code{\textbackslash help}, \code{\textbackslash d},
-\code{\textbackslash history}, history recall), one-shot use from the command line, and the analyzer
-on every \code{SELECT}. Not implemented: \code{<}, \code{>}, \code{OR}, aggregation, time
-ranges, and tables other than \code{processes}.
-
-\textbf{Analyzer, end to end.} With three recordings in the history (\code{user = 'root'},
-\code{name = 'curl'}, and an unfinished \code{name = 'date'}) and a 200{,}000-row \code{events.log},
-release build:
+\textbf{What runs.} Every statement in the grammar works, for processes and outgoing TCP connections,
+and the analyzer checks every \code{SELECT} on processes. We did not get to \code{AS OF}, joins, \code{OR} or
+process-state reconstruction. Below is a real session after recording a job of 100,000 program
+starts. The second query asks about the hour before recording began, so the analyzer answers it
+without opening the log.
 \begin{lstlisting}
-$ sysql "SELECT pid FROM processes WHERE name = 'ssh' AND user = 'daemon'"
+sysql> SELECT name, COUNT(*) FROM processes GROUP BY name ORDER BY count DESC LIMIT 3
+| name  | count |
+| true  | 99980 |
+| sleep | 1001  |
+| bc    | 1000  |
+sysql> SELECT time, pid, user FROM processes WHERE name = 'curl' AND time < 1797036012
 * answered without reading events.log, no recording could have kept a matching row:
-  #1 RECORD processes WHERE user = 'root' FOR 100: kept only user = uid 0 (shown as 'root')
-  #2 RECORD processes WHERE name = 'curl' FOR 100: kept only name = 'curl'
-  #3 RECORD processes WHERE name = 'date' FOR 600: kept only name = 'date'
+  #1 RECORD processes FOR 163: ran 2026-12-12 01:40:12 to 2026-12-12 01:42:55, but the
+     query only wants times up to 2026-12-12 00:40:11
 (0 rows)
 \end{lstlisting}
 
-\begin{table}[h]
-\centering
-\begin{tabular}{llr}
-\toprule
-query (200{,}000-row log) & verdict & wall time \\
-\midrule
-\code{name = 'ssh' AND user = 'daemon'} & Skip (every recording conflicts) & $\approx$ 0.00 s \\
-\code{time = <before any recording>} & Skip (time windows) & $\approx$ 0.00 s \\
-\code{name = 'ssh'} (recording \#1 kept all names) & Run & 4.4 s \\
-\bottomrule
-\end{tabular}
-\caption{Cost of a query with and without the analyzer's Skip. The analyzer's cost depends on the
-number of recordings, not on the size of the log. Much of the 4.4\,s is the per-row
-\code{/etc/passwd} lookup in the interpreter, which a Skip also avoids.}
-\label{tab:analyzer-time}
-\end{table}
-
-\textbf{The test that shows it works.} \code{cargo test} runs 41 tests, all passing; 19 are for the
-analyzer. The key one is a randomized soundness check. It generates random recordings with random
-start and end times (some unfinished) and simulates the kernel filter to produce the rows each would
-have logged, then runs 10{,}000 random queries. For every query the analyzer skips, it asserts that
-the interpreter's actual answer is empty:
+\code{cargo test} runs 72 tests, all passing. The key one
+checks soundness. It makes random recordings, simulates the kernel filter to get the rows each would
+log, then runs random queries and checks that every query the analyzer skips really is empty.
 \begin{lstlisting}
-10000 queries: 5955 skipped (all sound), 1249 run that came back empty
+10000 queries: 6265 skipped (all sound), 778 run that came back empty
+4786 queries with every clause: 2969 skipped (all sound)
 \end{lstlisting}
-About 60\% of the queries were answered without the interpreter, and no skip was ever wrong. The
-12\% that ran but came back empty are the price of over-approximation. They come mostly from recordings
-without a filter on the queried column, where the analyzer cannot tell what was kept.
+About 60\% of the queries never needed the log.
 
-\textbf{Recording cost.} The benchmark (\code{bench/}, three runs per setting, median, on a 4-CPU Ubuntu VM)
-recorded one target program while the machine started $N$ programs, 1\% of them the target:
+\textbf{Why we benchmarked.} Our proposal asked whether filtering inside the kernel reduces CPU
+overhead, data transfer and event loss compared with osquery. To test this on a real problem, let us
+consider a CI job that secretly sends secrets out with \code{curl}, as in the Codecov~\cite{codecov2021}
+and tj-actions~\cite{tjactions2025} attacks. Both tools watched a busy job of 100,000 program starts
+hiding 20 curls, then answered the same questions on the same data (Table~\ref{tab:ci}).
 
 \begin{table}[h]
 \centering\small
-\begin{tabular}{rrrrc}
+\begin{tabular}{lrr}
 \toprule
-program starts & SysQL filtered & SysQL unfiltered & osquery & targets found (SysQL / osquery) \\
+ & SysQL & osquery \\
 \midrule
-1{,}000 & 0.006 s & 0.026 s & 0.080 s & 10/10 \;/\; 10/10 \\
-10{,}000 & 0.011 s & 0.206 s & 0.655 s & 100/100 \;/\; 88--100/100 \\
-100{,}000 & 0.063 s & 2.082 s & 3.798 s & 1000/1000 \;/\; 453--753/1000 \\
+CPU used while watching the job & 0.02\,s & 3.41\,s \\
+curls caught & 20 / 20 & 9 / 20 \\
+``did curl run?'' (all events / filtered recording) & 15.6 / 1.2\,ms & 1{,}141\,ms \\
+a question about before recording began & 0.7\,ms (skipped) & 1{,}074\,ms \\
 \bottomrule
 \end{tabular}
-\caption{CPU time while recording. Filtering in the kernel used 4$\times$ to 84$\times$ less CPU than osquery across all settings.}
+\caption{The CI job with 100,000 program starts, 3 runs, median, on a 4-CPU VM. Query times are the median of 10.}
+\label{tab:ci}
 \end{table}
 
-SysQL never lost an event. Under sustained bursts (20{,}000 or more starts), osquery silently kept only
-66--76\% because the kernel's audit queue overflowed. Comparing SysQL filtered with SysQL unfiltered isolates the
-effect of the in-kernel filter, since the code is otherwise the same. For very small recordings
-osquery is cheaper overall, because SysQL pays about 0.1\,s to start bpftrace.
+\textbf{1. SysQL uses far less CPU than osquery}, here over 100 times less, and 4 to 84 times less across
+our earlier runs of 1,000 to 100,000 starts. The compiler puts the \code{WHERE} into the kernel, so
+unwanted events are dropped there, while osquery copies every event out and filters later.
+\textbf{2. SysQL lost nothing, osquery lost about half}, without saying so, because its audit queue
+overflowed. With SysQL only matching events leave the kernel, so nothing overflows, and
+\code{RECORD COUNT(*)} counted all 99,980 \code{true} runs exactly with 5 lines leaving the kernel.
+\textbf{3. SysQL answers questions 70 to 950 times faster than osquery}, because a log only holds
+what was recorded and a filtered one only what was asked for.
+\textbf{4. The analyzer answers some questions with no data at all}, while osquery has to search
+everything to find nothing.
 
-\textbf{Punchline.} Pushing the \code{WHERE} clause of \code{RECORD} into the kernel makes recording
-cheap and complete. Because what was recorded is described by those same compiled filters, a static
-analysis of them can answer many queries without reading the data, soundly. All three goals in
-Section~2 were met; the extra operators were not.
+\textbf{Punchline.} Letting the user say in the language what to keep, and compiling it into the
+kernel, makes recording cheap and complete. Because the compiled recordings describe exactly what
+was kept, a sound analysis can answer some queries without the data. We found no unsound skip, and
+the bugs we know of are listed in Section~\ref{sec:challenges}.
 
-\textbf{Effort.} The core system (parser, compiler, recorder, interpreter, shell, install script and
-benchmark) was committed November 21--22. The analyzer, the recorder changes it needed, its tests and
-documentation were added December 10. The final code is about 1{,}500 lines of Rust plus 780 lines
-of tests (Table~\ref{tab:loc}). \todo{Add how many weeks you spent on each component, including the
-design, proposal and presentation time before the first commit.}
+\textbf{Where it falls short.} SysQL wins when the question can be written down before it happens.
+A recording of only \code{curl} cannot answer ``what else ran?'', so osquery, which keeps everything,
+is better when you do not know what to look for. Under normal load osquery also caught all 20
+curls, and for very short recordings it is cheaper since bpftrace takes about 0.1\,s to start. Our
+job is a stand-in on one VM, and a real CI runner, more runs, a connections benchmark and an index
+for large logs would make the results stronger.
+
+\textbf{Back to our goals.} We asked how to keep recording cheap while still having enough to
+answer questions later. The minimum goal is fully met, the target goal is met except \code{AS OF},
+joins and state reconstruction, and the reach goal of counting in the kernel and beating osquery on a
+chosen workload is met.
+
+\textbf{Effort.} We spent about a week planning the language and architecture and writing the
+proposal, about two weeks getting to the demo (parser, compiler, recorder, interpreter, shell and the
+first benchmark), and the last week on the analyzer's extensions, the new clauses, counting in the
+kernel, connections, the final benchmarks and this report. The final code is about 2,200 lines of
+Rust and 1,550 lines of tests (Table~\ref{tab:loc}).
+
 
 %======================================================================
 \section{Contribution statement}
 
-\textbf{Contributors.} \todo{Confirm and complete; the following is taken from the commit history.}
-\begin{itemize}
-\item \textbf{Shray Arora} built the parser, compiler, recorder, interpreter, interactive shell,
-table display, install script, and the osquery benchmark and its write-up.
-\item \textbf{Lekhit Borole} built the static analyzer and its soundness tests, changed the recorder
-so the history explains every logged row, and wrote this report.
-\end{itemize}
+\textbf{Contributors.} \textbf{Shray Arora} came up with the idea, designed the language, wrote
+the proposal, and built the parser, compiler, recorder, interpreter, shell and display, the new
+\code{SELECT} clauses, counting in the kernel, the connections table, and both benchmarks, and worked on
+the final report. \textbf{Lekhit Borole} built the static analyzer and its soundness tests, changed
+the recorder so the history explains every logged row, and worked on the final report.
 
-\textbf{AI statement.} The static analyzer, the recorder changes it required, the analyzer's tests and
-documentation, and a first draft of this report were produced with Claude Code, an AI coding
-assistant. It read the existing code, proposed and implemented the analyzer design, wrote and ran the
-tests, and measured the results reported here. It was most helpful for working through edge cases
-systematically: interrupted recordings, the interpreter's string comparisons, and the \code{nsecs}
-filter. It was also useful for writing the randomized soundness test. It needed human direction on
-what the analyzer should guarantee (over-approximation, never missing a valid answer).
-\todo{Describe how you reviewed and checked the AI's work, and how AI was or was not used for the
-other components and the proposal.}
+\textbf{AI statement.} We used Claude Code as an AI assistant. It wrote much of the code for the
+analyzer, the new clauses, kernel counting, connections and the benchmark scripts from our design
+and step-by-step plans, and helped edit this report. We used Claude Code skills to keep commits and
+documentation in our own style. We checked its output with 72 unit tests (including a randomized
+soundness test and code we broke on purpose to see the tests fail), by running every feature
+ourselves in the VM. We used an LLM as a judge that scored the documentation it wrote against our own 10-point rubric and test cases with gold answers we wrote ourselves. It was most
+helpful for edge cases and tests, and least helpful when it made choices on its own, so we
+reviewed every step.
+
 
 %======================================================================
 \section{Conclusions}
 
-The most interesting result to us was how much a static analysis depends on the system around it.
-The analysis itself is a small abstract interpretation over boxes. Making its guarantee true for
-the real program required finding every way a row can reach the log without a matching history
-entry, and that required changing the recorder, not the analyzer. A second surprise was that
-analyzing the \emph{compiled} program rather than the source statement exposed a real bug: a
-\code{time} condition in \code{RECORD} filters on time since boot. Writing the semantics precisely
-turned up similar corners, such as \code{pid = 042} versus \code{pid = '042'}, and names longer
-than 15 bytes.
+We really enjoyed this project. The biggest thing we learned is that the ideas from this class are
+not just theory. Treating a monitoring rule as a program and compiling it into the kernel is the lens of thinking that
+made recording cheap and complete, and let the analyzer answer some questions with no data.
 
-Next steps, in order: fix the \code{time} compilation; support time ranges and \code{<}/\code{>}
-(the box domain extends naturally to intervals); add \code{OR}, which turns boxes into unions of
-boxes; and let the analyzer go beyond a yes/no answer, telling the interpreter which recordings'
-rows can matter so it scans only those parts of the log.
+The most surprising part was the benchmark. We saw that a mature tool like osquery (with a real database) lost about half the events on a busy job, and our plain log file answered questions 70 times faster.
+We were also surprised how much a static analysis depends on the system around it. Making the
+analyzer sound meant changing the recorder, and reading the compiled program exposed a bug in
+how \code{time} was compiled. Writing the semantics precisely turned up similar corners, like
+\code{pid = '042'}. The hardest part was making every piece honest, from the kernel rejecting our
+first counting program to a fair comparison with osquery.
 
-\todo{In your own words: what you learned, whether you enjoyed it, what was hardest, what you would
-do differently, whether you will keep working on SysQL, and any feedback on how the project was structured.}
+If we did it again, we would start from a real use case like the CI attacks, benchmark it from the
+first week, and agree early on who owns which component. We plan to keep working on SysQL. Next we
+want to record process exits to support \code{AS OF}, and add \code{OR} to the analyzer as unions
+of boxes. Longer term, we want SysQL to cover what osquery
+covers, with all of its fields and tables, and store recordings in a real database, while keeping
+the filtering in the kernel that makes it cheap.
+
 
 %======================================================================
 \begin{thebibliography}{99}
@@ -614,6 +663,31 @@ bpftrace: High-level tracing language for Linux.
 \bibitem{osquery}
 osquery: SQL powered operating system instrumentation, monitoring, and analytics.
 \newblock \url{https://osquery.io}.
+
+\bibitem{codecov2021}
+Codecov.
+\newblock Bash Uploader security update, April 2021.
+\newblock \url{https://about.codecov.io/security-update/}.
+
+\bibitem{tjactions2025}
+StepSecurity.
+\newblock Harden-Runner detection: tj-actions/changed-files action is compromised (CVE-2025-30066), March 2025.
+\newblock \url{https://www.stepsecurity.io/blog/harden-runner-detection-tj-actions-changed-files-action-is-compromised}.
+
+\bibitem{pasquier2017}
+T.~Pasquier, X.~Han, M.~Goldstein, T.~Moyer, D.~Eyers, M.~Seltzer, and J.~Bacon.
+\newblock Practical whole-system provenance capture.
+\newblock In \emph{Proceedings of the ACM Symposium on Cloud Computing (SoCC)}, pages 405--418, 2017.
+
+\bibitem{solleza2022}
+F.~Solleza, A.~Crotty, S.~Karumuri, N.~Tatbul, and S.~Zdonik.
+\newblock Mach: A pluggable metrics storage engine for the age of observability.
+\newblock In \emph{Proceedings of the Conference on Innovative Data Systems Research (CIDR)}, 2022.
+
+\bibitem{beehouse}
+R.~Tang.
+\newblock An expressive query interface for kernel telemetry (BeeHouse).
+\newblock Undergraduate honors thesis, Department of Computer Science, Brown University, May 2024.
 
 \end{thebibliography}
 
